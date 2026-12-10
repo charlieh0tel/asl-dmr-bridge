@@ -153,9 +153,9 @@ pub(crate) struct GainConfig {
 pub(crate) struct AgcConfig {
     pub(crate) enabled: bool,
     pub(crate) target_dbfs: f32,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub(crate) attack: Duration,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub(crate) release: Duration,
     pub(crate) max_gain_db: f32,
     pub(crate) noise_gate_dbfs: f32,
@@ -237,7 +237,7 @@ pub(crate) struct LimiterSection {
 pub(crate) struct StatsConfig {
     /// Period for the cumulative-counters heartbeat log.  `0s` disables
     /// the heartbeat entirely (per-call lines still emit).
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub(crate) heartbeat_interval: Duration,
     /// When true, a heartbeat tick that saw zero new frames in either
     /// direction since the previous tick is suppressed.  Predictable
@@ -246,11 +246,11 @@ pub(crate) struct StatsConfig {
     /// Per-call summary lines below this duration are suppressed.
     /// Cumulative counters still see the call's frames + drops.
     /// Filters out PTT-tap noise.
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub(crate) min_call_log_duration: Duration,
     /// Period for the delta-counters rollup log.  Logs calls, frames,
     /// and drops per direction since the previous rollup.  `0s` disables.
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub(crate) summary_interval: Duration,
 }
 
@@ -289,11 +289,14 @@ pub(crate) struct BrandmeisterApiConfig {
     #[serde(default)]
     pub(crate) static_talkgroups_ts2: Option<Vec<dmr_types::Talkgroup>>,
     /// Optional periodic re-run of the startup peer-profile log +
-    /// static-TG reconciliation.  Default `0` runs once at startup
+    /// static-TG reconciliation.  Default `"0s"` runs once at startup
     /// only.  A positive duration spawns a background task that
     /// repeats `provision` on each tick, so SelfCare edits made
     /// while the bridge is up get corrected on the next pass.
-    #[serde(with = "humantime_serde", default = "default_bm_reconcile_interval")]
+    #[serde(
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required",
+        default = "default_bm_reconcile_interval"
+    )]
     pub(crate) reconcile_interval: Duration,
 }
 
@@ -342,14 +345,14 @@ pub(crate) struct PeerConfig {
     /// just omit those fields.
     #[serde(default)]
     pub(crate) subscriber_file: Option<PathBuf>,
-    /// Optional periodic re-load of `subscriber_file`.  Default `0`
+    /// Optional periodic re-load of `subscriber_file`.  Default `"0s"`
     /// = load once at startup only (existing behavior).  A positive
     /// duration spawns a background task that re-parses the CSV on
     /// each tick; a parse failure is logged and the prior table
     /// stays in place, so a transient corruption can't blank out
     /// callsign enrichment.
     #[serde(
-        with = "humantime_serde",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required",
         default = "default_subscriber_refresh_interval"
     )]
     pub(crate) subscriber_refresh_interval: Duration,
@@ -523,11 +526,14 @@ pub(crate) struct DmrConfig {
     pub(crate) slot: Slot,
     pub(crate) talkgroup: Talkgroup,
     pub(crate) call_type: CallType,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub(crate) hang_time: Duration,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub(crate) stream_timeout: Duration,
-    #[serde(with = "humantime_serde", default = "default_tx_timeout")]
+    #[serde(
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required",
+        default = "default_tx_timeout"
+    )]
     pub(crate) tx_timeout: Duration,
 }
 
@@ -560,7 +566,7 @@ pub(crate) struct NetworkConfig {
     /// (mode 0600) and reference it from the config.
     #[serde(default)]
     pub(crate) password_file: Option<PathBuf>,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub(crate) keepalive_interval: Duration,
     pub(crate) keepalive_missed_limit: u32,
 }
@@ -939,6 +945,29 @@ keepalive_missed_limit = 3
 
     fn parse(text: &str) -> Result<Config, ConfigError> {
         Config::parse_str(Path::new("test.toml"), text)
+    }
+
+    /// Duration strings in shipped and documented configs, plus a
+    /// multi-unit form; guards the duration serde helper.
+    #[test]
+    fn parse_duration_forms() {
+        let cases = [
+            ("0s", Duration::ZERO),
+            ("10ms", Duration::from_millis(10)),
+            ("500ms", Duration::from_millis(500)),
+            ("5s", Duration::from_secs(5)),
+            ("180s", Duration::from_secs(180)),
+            ("12h", Duration::from_secs(12 * 3600)),
+            ("1h 30m", Duration::from_secs(90 * 60)),
+        ];
+        for (text, expected) in cases {
+            let config = MINIMAL.replace(
+                r#"hang_time = "500ms""#,
+                &format!(r#"hang_time = "{text}""#),
+            );
+            let cfg = parse(&config).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(cfg.dmr.hang_time, expected, "{text}");
+        }
     }
 
     #[test]
