@@ -34,7 +34,7 @@ cpal = "0.17.3"
 csv = "1.4"
 getrandom = "0.4.2"
 hex = "0.4.3"
-humantime-serde = "1.1.1"
+jiff = { version = "1.1.1", default-features = false, features = ["serde", "std"] }
 proptest = "1.11.0"
 reqwest = { version = "0.13.3", features = ["json"] }
 secrecy = "0.10.3"
