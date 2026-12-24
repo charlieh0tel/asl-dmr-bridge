@@ -31,7 +31,7 @@ Used by the bridge diagnostic recorder and by `ambe-tool decode --in-format bin`
 - **File:** concatenated frames, no header; length is always a multiple of 7
 - **Timing:** one frame per 20 ms
 
-This is the FEC-stripped, chip-to-mbelib-permuted form.  To recover it from
+This is the Golay-corrected, chip-to-mbelib-permuted form.  To recover it from
 a `.ambe` file: `channel_decode` then `permute_chip_to_mbelib`.
 
 ### Diagnostic recorder files

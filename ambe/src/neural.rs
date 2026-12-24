@@ -36,6 +36,7 @@ use crate::gru::COND_DIM;
 use crate::gru::read_meta;
 use crate::gru::silence_pcm;
 use crate::gru::ulaw_decode;
+use crate::voice_channel::RAW_BYTES;
 use dmr_types::AmbeFrame;
 use dmr_types::PCM_SAMPLES;
 use dmr_types::PcmFrame;
@@ -348,8 +349,21 @@ pub(crate) const SILENCE_PCM: PcmFrame = [0i16; PCM_SAMPLES];
 
 /// Convert one channel-coded AMBE frame to the 9 VQ field indices the
 /// decoder model expects.  Inverts `encode_real_frame`'s scatter step.
+/// Golay-corrected, but ignores the FEC verdict; see `received_row`.
 pub(crate) fn frame_to_vq(frame: &AmbeFrame) -> VqRow {
-    let mbelib = crate::voice_channel::to_source_bits(frame);
+    chip_bits_to_vq(&crate::voice_channel::channel_decode(frame))
+}
+
+/// `frame_to_vq` for a received frame: `None` when FEC flags it as
+/// an erasure (too many bit errors to trust).
+pub(crate) fn received_row(frame: &AmbeFrame) -> Option<VqRow> {
+    let decoded = crate::voice_channel::channel_decode_checked(frame);
+    (!decoded.is_erasure()).then(|| chip_bits_to_vq(&decoded.raw()))
+}
+
+/// Gather the 9 VQ field indices from 49 chip-order source bits.
+fn chip_bits_to_vq(chip: &[u8; RAW_BYTES]) -> VqRow {
+    let mbelib = crate::voice_channel::permute_chip_to_mbelib(chip);
     let ambe_d = crate::voice_channel::unpack_msb_first(&mbelib);
     let mut vq = VqRow::default();
     for (j, field) in FIELDS_DMR_3600X2450.iter().enumerate() {
@@ -673,10 +687,10 @@ impl NeuralDecoder {
 
 impl Decoder for NeuralDecoder {
     fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
-        match self
-            .window
-            .push(frame_to_vq(ambe.unwrap_or(&SILENCE_FRAME)))
-        {
+        match self.window.push(
+            ambe.and_then(received_row)
+                .unwrap_or_else(|| frame_to_vq(&SILENCE_FRAME)),
+        ) {
             Some(window) => self.run_frame(&window),
             None => Ok(SILENCE_PCM),
         }
