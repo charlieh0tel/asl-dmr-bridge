@@ -92,6 +92,10 @@ const RPTK_LEN: usize = TAG_RPTK.len() + REPEATER_ID_WIRE_LEN + DIGEST_LEN;
 
 const MAX_RECV: usize = 512;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Resend interval for an unanswered auth-stage packet (RPTL, RPTK,
+/// RPTC), within `AUTH_TIMEOUT`.  Without it, one lost UDP packet
+/// costs the whole timeout plus reconnect backoff.
+const AUTH_RETRANSMIT: Duration = Duration::from_secs(2);
 
 /// Reconnect backoff: doubles each failure, capped.
 const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
@@ -403,6 +407,53 @@ async fn authenticate(
     }
 }
 
+/// Send an auth-stage `pkt`, resending it every `AUTH_RETRANSMIT`
+/// until `reply` resolves a received packet.  `reply` returns `None`
+/// to skip a packet and keep waiting.
+async fn auth_exchange<T>(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+    stage: &'static str,
+    pkt: &[u8],
+    mut reply: impl FnMut(&[u8]) -> Option<Result<T, NetworkError>>,
+) -> Result<T, NetworkError> {
+    loop {
+        socket.send(pkt).await?;
+        debug!("sent {stage} ({} bytes)", pkt.len());
+        let wait = async {
+            loop {
+                let len = socket.recv(buf).await?;
+                if let Some(result) = reply(&buf[..len]) {
+                    return result;
+                }
+            }
+        };
+        match tokio::time::timeout(AUTH_RETRANSMIT, wait).await {
+            Ok(result) => return result,
+            Err(_) => debug!("no reply to {stage} in {AUTH_RETRANSMIT:?}; resending"),
+        }
+    }
+}
+
+/// Reply to RPTK or RPTC: RPTACK accepts, MSTNAK rejects, anything
+/// else is unexpected.
+fn expect_rptack(
+    data: &[u8],
+    stage: &'static str,
+    nak_stage: &'static str,
+) -> Option<Result<(), NetworkError>> {
+    if data.starts_with(TAG_MSTNAK) {
+        return Some(Err(NetworkError::MasterNak { stage: nak_stage }));
+    }
+    if !data.starts_with(TAG_RPTACK) {
+        return Some(Err(NetworkError::UnexpectedResponse {
+            stage,
+            preview: data[..data.len().min(10)].to_vec(),
+        }));
+    }
+    Some(Ok(()))
+}
+
 async fn authenticate_inner(
     socket: &UdpSocket,
     config: &RuntimeConfig,
@@ -412,59 +463,41 @@ async fn authenticate_inner(
     let mut buf = [0u8; MAX_RECV];
     let dmr_id = config.peer.dmr_id;
 
-    // Step 1: RPTL
-    socket.send(&build_tagged(TAG_RPTL, dmr_id)).await?;
-    debug!("sent RPTL");
-
-    let nonce = loop {
-        let len = socket.recv(&mut buf).await?;
-        let data = &buf[..len];
-        if data.starts_with(TAG_MSTNAK) {
-            return Err(NetworkError::MasterNak { stage: "login" });
-        }
-        if data.starts_with(TAG_RPTACK) && data.len() >= TAG_RPTACK.len() + NONCE_LEN {
-            let mut nonce = [0u8; NONCE_LEN];
-            nonce.copy_from_slice(&data[TAG_RPTACK.len()..TAG_RPTACK.len() + NONCE_LEN]);
-            break nonce;
-        }
-    };
+    // Step 1: RPTL; skip anything but MSTNAK or RPTACK + nonce.
+    let nonce = auth_exchange(
+        socket,
+        &mut buf,
+        "RPTL",
+        &build_tagged(TAG_RPTL, dmr_id),
+        |data| {
+            if data.starts_with(TAG_MSTNAK) {
+                return Some(Err(NetworkError::MasterNak { stage: "login" }));
+            }
+            let nonce = data.strip_prefix(TAG_RPTACK)?.first_chunk::<NONCE_LEN>()?;
+            Some(Ok(*nonce))
+        },
+    )
+    .await?;
 
     // Step 2: RPTK
-    socket
-        .send(&build_rptk(dmr_id, &nonce, password.expose_secret()))
-        .await?;
-    debug!("sent RPTK");
-
-    let len = socket.recv(&mut buf).await?;
-    let data = &buf[..len];
-    if data.starts_with(TAG_MSTNAK) {
-        return Err(NetworkError::MasterNak {
-            stage: "auth (incorrect password)",
-        });
-    }
-    if !data.starts_with(TAG_RPTACK) {
-        return Err(NetworkError::UnexpectedResponse {
-            stage: "RPTK",
-            preview: data[..data.len().min(10)].to_vec(),
-        });
-    }
+    auth_exchange(
+        socket,
+        &mut buf,
+        "RPTK",
+        &build_rptk(dmr_id, &nonce, password.expose_secret()),
+        |data| expect_rptack(data, "RPTK", "auth (incorrect password)"),
+    )
+    .await?;
 
     // Step 3: RPTC config
-    let config_pkt = profile.config_packet(config);
-    debug!("sending RPTC config: {} bytes", config_pkt.len());
-    socket.send(&config_pkt).await?;
-
-    let len = socket.recv(&mut buf).await?;
-    let data = &buf[..len];
-    if data.starts_with(TAG_MSTNAK) {
-        return Err(NetworkError::MasterNak { stage: "config" });
-    }
-    if !data.starts_with(TAG_RPTACK) {
-        return Err(NetworkError::UnexpectedResponse {
-            stage: "RPTC",
-            preview: data[..data.len().min(10)].to_vec(),
-        });
-    }
+    auth_exchange(
+        socket,
+        &mut buf,
+        "RPTC",
+        &profile.config_packet(config),
+        |data| expect_rptack(data, "RPTC", "config"),
+    )
+    .await?;
     debug!("RPTC accepted");
 
     Ok(())
@@ -635,6 +668,8 @@ mod tests {
     use super::*;
     use dmr_wire::dmrd::PACKET_SIZE as DMRD_PACKET_SIZE;
     use dmr_wire::voice::outbound;
+
+    use crate::network::brandmeister::Brandmeister;
 
     const TEST_ID_BYTES: [u8; 4] = [0x00, 0x12, 0xD6, 0x87];
 
@@ -1020,6 +1055,44 @@ mod tests {
             matches!(result, Err(NetworkError::MasterDisconnect)),
             "expected MasterDisconnect, got {result:?}"
         );
+    }
+
+    // --- authenticate ---
+
+    #[tokio::test]
+    async fn authenticate_resends_lost_rptl() {
+        // The fake master ignores the first RPTL, as if it were lost.
+        let (config, master, bridge) = keepalive_rig().await;
+        let fake_master = async {
+            let mut buf = [0u8; MAX_RECV];
+            let mut rptl_seen = 0;
+            loop {
+                let (len, from) = master.recv_from(&mut buf).await.unwrap();
+                let data = &buf[..len];
+                let reply: &[u8] = if data.starts_with(TAG_RPTL) {
+                    rptl_seen += 1;
+                    if rptl_seen == 1 {
+                        continue;
+                    }
+                    b"RPTACK\x01\x02\x03\x04"
+                } else if data.starts_with(TAG_RPTK) {
+                    TAG_RPTACK
+                } else {
+                    // RPTC: the last stage.
+                    master.send_to(TAG_RPTACK, from).await.unwrap();
+                    return rptl_seen;
+                };
+                master.send_to(reply, from).await.unwrap();
+            }
+        };
+        let password = SecretString::from("pw");
+        let cancel = CancellationToken::new();
+        let (auth, rptl_seen) = tokio::join!(
+            authenticate(&bridge, &config, &password, &Brandmeister, &cancel),
+            fake_master,
+        );
+        auth.expect("auth should survive one lost RPTL");
+        assert_eq!(rptl_seen, 2);
     }
 
     // --- end_session ---

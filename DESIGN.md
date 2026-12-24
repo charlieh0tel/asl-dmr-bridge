@@ -185,6 +185,10 @@ Client -> Server:  RPTC + config_packet[302]
 Server -> Client:  RPTACK  (or MSTNAK on failure)
 ```
 
+Each stage's packet is resent every `AUTH_RETRANSMIT` (2 s) until
+answered, all within the overall `AUTH_TIMEOUT` (10 s); one lost UDP
+packet no longer costs the whole timeout plus reconnect backoff.
+
 Auth hash is plain SHA256 (NOT HMAC). 4-byte raw nonce is prepended to the
 password bytes, SHA256'd, 32-byte raw digest sent in RPTK.
 
