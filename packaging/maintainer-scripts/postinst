@@ -1,9 +1,12 @@
 #!/bin/sh
 set -e
 
-# Units enabled for boot on first install.  No auto-start: both
-# services need operator config (config.toml; SERIAL).
-UNITS="asl-dmr-bridge.service ambeserver.service asl-dmr-bridge-update-subscribers.timer"
+# Units enabled for boot on first install.  No auto-start: the
+# bridge needs config.toml.
+UNITS="asl-dmr-bridge.service asl-dmr-bridge-update-subscribers.timer"
+# Never enabled by the package (needs SERIAL in /etc/default/ambeserver);
+# an admin's enable is kept across upgrades.
+MANUAL_UNITS="ambeserver.service"
 
 case "$1" in
     configure|abort-upgrade|abort-deconfigure|abort-remove)
@@ -17,6 +20,13 @@ case "$1" in
             else
                 deb-systemd-helper update-state "$unit" >/dev/null || true
             fi
+        done
+        for unit in $MANUAL_UNITS; do
+            if deb-systemd-helper debian-installed "$unit" \
+                && deb-systemd-helper --quiet was-enabled "$unit"; then
+                deb-systemd-helper enable "$unit" >/dev/null || true
+            fi
+            deb-systemd-helper update-state "$unit" >/dev/null || true
         done
         ;;
 esac

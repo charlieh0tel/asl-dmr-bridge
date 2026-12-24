@@ -34,6 +34,15 @@ BRANDMEISTER_PASSWORD=...
 BRANDMEISTER_API_KEY=...
 ```
 
+The bridge unit and the subscriber-refresh timer are enabled on first
+install; an admin's `systemctl disable` survives upgrades.
+`ambeserver.service` is never enabled by the package: set `SERIAL` in
+`/etc/default/ambeserver`, then `systemctl enable --now ambeserver`.
+
+Both units give up after 5 failed starts in 5 minutes (and at once on
+a usage error, exit 2, e.g. `SERIAL` unset).  After fixing the cause,
+`systemctl restart` the unit.
+
 Three ONNX encoder models ship under `/usr/share/asl-dmr-bridge/models/`:
 the default `encoder-aug52-2026-05-15.onnx` (±12 dB gain augmentation),
 `encoder-aug50-2026-05-06.onnx` for rollback, and `encoder-dmr50-2026-05-04.onnx`.

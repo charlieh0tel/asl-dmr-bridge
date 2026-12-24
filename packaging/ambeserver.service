@@ -1,18 +1,27 @@
 [Unit]
 Description=AMBEserver UDP-to-serial proxy for a DVSI AMBE-3000R
 After=local-fs.target
+# Stop retrying after 5 failed starts in 5 min (config error, missing
+# hardware); `systemctl restart` once fixed.
+StartLimitIntervalSec=5min
+StartLimitBurst=5
 
 [Service]
 Type=simple
 # Defaults match ambeserver's own clap defaults; the operator-supplied
 # /etc/default/ambeserver overrides them.  SERIAL has no default --
-# the unit fails fast at clap parsing if the operator hasn't set it.
+# unset, ambeserver exits 2 (usage error) and is not restarted.  The
+# package does not enable this unit; `systemctl enable --now
+# ambeserver` after setting SERIAL.
 Environment=BAUD=460800
 Environment=LISTEN=127.0.0.1:2460
 EnvironmentFile=-/etc/default/ambeserver
 ExecStart=/usr/bin/ambeserver --serial "${SERIAL}" --baud "${BAUD}" --listen "${LISTEN}"
 Restart=on-failure
 RestartSec=5
+# 2 = clap usage error: retrying can't help.  Config-file errors exit
+# 1 like transient ones, so StartLimit* bounds those instead.
+RestartPreventExitStatus=2
 
 DynamicUser=yes
 SupplementaryGroups=dialout
