@@ -152,6 +152,10 @@ pub(crate) async fn rx_task(
 /// both sent as USRP TEXT (frame_type=2) packets at call boundaries.
 /// `agc`, when `Some`, processes voice samples in place per frame
 /// and resets state on unkey so each new talker starts neutral.
+///
+/// Cancel does not stop the task directly: it keeps sending, unpaced,
+/// until `rx` closes (voice_task returned after queuing its unkey) or
+/// `SHUTDOWN_DRAIN` elapses.
 #[expect(
     clippy::too_many_arguments,
     reason = "tx_task is the bridge's USRP-out hub: socket + 2 channel ends + remote addr + tg + byte_swap + agc + record dir + cancel; refactor when there's a clear grouping, not preemptively."
@@ -183,21 +187,23 @@ pub(crate) async fn tx_task(
     let mut agc_out_recorder: Option<WavRecorder> = None;
     let mut current_dmr_stream_id: Option<u32> = None;
     let mut had_voice_in_call = false;
+    // Set on cancel.  Until then (or until `rx` closes), keep sending
+    // so voice_task's on_shutdown unkey reaches the FM peer.
+    let mut drain_deadline: Option<Instant> = None;
+    // voice_task drops both senders together; whichever closes first,
+    // only `rx` closing ends the task so a queued unkey isn't lost.
+    let mut metadata_open = true;
     loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
-                finalize_agc_out_call(
-                    &mut agc_out_levels,
-                    &mut agc_out_recorder,
-                    &mut current_dmr_stream_id,
-                    &mut had_voice_in_call,
-                    agc.as_mut(),
-                );
-                return Ok(());
+            _ = cancel.cancelled(), if drain_deadline.is_none() => {
+                drain_deadline = Some(Instant::now() + crate::SHUTDOWN_DRAIN);
             }
-            event = metadata_rx.recv() => {
-                let Some(event) = event else { return Ok(()) };
+            event = metadata_rx.recv(), if metadata_open => {
+                let Some(event) = event else {
+                    metadata_open = false;
+                    continue;
+                };
                 let text = match event {
                     MetaEvent::Call(meta) => {
                         // Not PII: callsign + first name come from the
@@ -247,18 +253,11 @@ pub(crate) async fn tx_task(
                 if is_voice {
                     let deadline = next_voice_send.unwrap_or_else(Instant::now);
                     if Instant::now() < deadline {
+                        // Cancel cuts pacing short: on shutdown the
+                        // remaining frames and the unkey go out now.
                         tokio::select! {
                             biased;
-                            _ = cancel.cancelled() => {
-                                finalize_agc_out_call(
-                                    &mut agc_out_levels,
-                                    &mut agc_out_recorder,
-                                    &mut current_dmr_stream_id,
-                                    &mut had_voice_in_call,
-                                    agc.as_mut(),
-                                );
-                                return Ok(());
-                            }
+                            _ = cancel.cancelled() => {}
                             _ = sleep_until(deadline) => {}
                         }
                     }
@@ -332,6 +331,18 @@ pub(crate) async fn tx_task(
                 if let Err(e) = socket.send_to(&buf, remote).await {
                     warn!("USRP tx: send error: {e}");
                 }
+            }
+            _ = sleep_until(drain_deadline.unwrap_or_else(Instant::now)),
+                if drain_deadline.is_some() => {
+                warn!("USRP tx: shutdown drain timed out after {:?}", crate::SHUTDOWN_DRAIN);
+                finalize_agc_out_call(
+                    &mut agc_out_levels,
+                    &mut agc_out_recorder,
+                    &mut current_dmr_stream_id,
+                    &mut had_voice_in_call,
+                    agc.as_mut(),
+                );
+                return Ok(());
             }
         }
     }
@@ -527,5 +538,74 @@ mod tests {
             SENT_FRAMES,
             "every frame drained or reported dropped"
         );
+    }
+
+    #[tokio::test]
+    async fn tx_task_sends_queued_unkey_after_cancel() {
+        const VOICE_FRAMES: usize = 3;
+        const TALKGROUP: u32 = 9;
+        const RECV_TIMEOUT: Duration = Duration::from_secs(5);
+
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioFrame>(VOICE_FRAMES + 1);
+        let (metadata_tx, metadata_rx) = mpsc::channel::<MetaEvent>(1);
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        // What voice_task leaves behind: tail of a call plus the
+        // on_shutdown unkey, queued after cancel, then senders dropped.
+        cancel.cancel();
+        for _ in 0..VOICE_FRAMES {
+            audio_tx
+                .send(AudioFrame {
+                    keyup: true,
+                    samples: make_voice_frame().audio,
+                    dmr_stream_id: None,
+                })
+                .await
+                .unwrap();
+        }
+        audio_tx
+            .send(AudioFrame {
+                keyup: false,
+                samples: None,
+                dmr_stream_id: None,
+            })
+            .await
+            .unwrap();
+        drop(audio_tx);
+        drop(metadata_tx);
+
+        tokio::time::timeout(
+            RECV_TIMEOUT,
+            tx_task(
+                socket,
+                audio_rx,
+                metadata_rx,
+                peer.local_addr().unwrap(),
+                TALKGROUP,
+                false,
+                None,
+                None,
+                None,
+                cancel,
+            ),
+        )
+        .await
+        .expect("tx_task must exit once its input closes")
+        .unwrap();
+
+        let mut buf = [0u8; PACKET_SIZE + RECV_SLACK];
+        let mut keyups = Vec::new();
+        for _ in 0..=VOICE_FRAMES {
+            let (len, _) = tokio::time::timeout(RECV_TIMEOUT, peer.recv_from(&mut buf))
+                .await
+                .expect("peer recv timed out")
+                .unwrap();
+            keyups.push(Frame::parse(&buf[..len], false).unwrap().keyup);
+        }
+        let mut expected = vec![true; VOICE_FRAMES];
+        expected.push(false);
+        assert_eq!(keyups, expected, "voice tail then unkey");
     }
 }

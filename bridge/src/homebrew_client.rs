@@ -364,8 +364,14 @@ async fn connect_once(
 
     let result = keepalive_loop(&socket, config, &dmrd_tx, dmrd_out_rx, cancel.clone()).await;
 
-    // Best-effort RPTCL on any disconnect (clean or error).
-    send_rptcl(&socket, config.peer.dmr_id).await;
+    end_session(
+        &socket,
+        config.peer.dmr_id,
+        dmrd_out_rx,
+        &cancel,
+        crate::SHUTDOWN_DRAIN,
+    )
+    .await;
 
     result.map_err(|source| ConnectError {
         authed: true,
@@ -567,6 +573,52 @@ async fn keepalive_loop(
                     debug!("DMRD tx {kind} ({} bytes)", pkt.len());
                 }
             }
+        }
+    }
+}
+
+/// Close out an authenticated session.  On shutdown, first forward
+/// voice_task's on_shutdown terminator (otherwise BM never sees the
+/// call end), then best-effort RPTCL on any disconnect (clean or
+/// error).
+async fn end_session(
+    socket: &UdpSocket,
+    dmr_id: DmrId,
+    dmrd_out_rx: &mut DmrdOutReceiver,
+    cancel: &CancellationToken,
+    drain_budget: Duration,
+) {
+    if cancel.is_cancelled() {
+        drain_outbound(socket, dmrd_out_rx, drain_budget).await;
+    }
+    send_rptcl(socket, dmr_id).await;
+}
+
+/// Forward DMRD packets still queued (or about to be) by voice_task
+/// after cancel, in queue order.  Ends when the queue closes
+/// (voice_task returned and dropped its sender) or after `budget`,
+/// whichever is first.
+async fn drain_outbound(socket: &UdpSocket, dmrd_out_rx: &mut DmrdOutReceiver, budget: Duration) {
+    let deadline = sleep(budget);
+    tokio::pin!(deadline);
+    loop {
+        let out = tokio::select! {
+            biased;
+            out = dmrd_out_rx.recv() => out,
+            _ = &mut deadline => {
+                warn!("DMRD shutdown drain timed out after {budget:?}");
+                return;
+            }
+        };
+        let Some(out) = out else { return };
+        let pkt = out.packet();
+        let kind = out.kind();
+        match socket.send(pkt).await {
+            Ok(_) => debug!("DMRD tx shutdown drain {kind} ({} bytes)", pkt.len()),
+            Err(e) => warn!(
+                "DMRD tx shutdown drain {kind} error ({} bytes): {e}",
+                pkt.len()
+            ),
         }
     }
 }
@@ -924,6 +976,84 @@ mod tests {
         assert!(
             matches!(result, Err(NetworkError::MasterDisconnect)),
             "expected MasterDisconnect, got {result:?}"
+        );
+    }
+
+    // --- end_session ---
+
+    /// Generous recv bound so a hung drain fails the test instead of
+    /// hanging it.
+    const END_SESSION_RECV_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Connected (master, bridge) loopback pair.
+    async fn socket_pair() -> (UdpSocket, UdpSocket) {
+        let master = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bridge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        bridge.connect(master.local_addr().unwrap()).await.unwrap();
+        (master, bridge)
+    }
+
+    async fn recv_packet(master: &UdpSocket) -> Vec<u8> {
+        let mut buf = [0u8; MAX_RECV];
+        let (len, _) = tokio::time::timeout(END_SESSION_RECV_TIMEOUT, master.recv_from(&mut buf))
+            .await
+            .expect("master recv timed out")
+            .unwrap();
+        buf[..len].to_vec()
+    }
+
+    #[tokio::test]
+    async fn end_session_on_cancel_sends_queued_dmrd_before_rptcl() {
+        let (master, bridge) = socket_pair().await;
+        let (out_tx, mut out_rx) = outbound::channel(8);
+        let voice_pkt = [0x11u8; DMRD_PACKET_SIZE];
+        let term_pkt = [0x22u8; DMRD_PACKET_SIZE];
+        out_tx.try_send_voice(voice_pkt).unwrap();
+        out_tx.send_control(term_pkt).unwrap();
+        // voice_task drops its sender after on_shutdown.
+        drop(out_tx);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        end_session(
+            &bridge,
+            test_dmr_id(),
+            &mut out_rx,
+            &cancel,
+            END_SESSION_RECV_TIMEOUT,
+        )
+        .await;
+
+        assert_eq!(recv_packet(&master).await, voice_pkt);
+        assert_eq!(recv_packet(&master).await, term_pkt);
+        assert_eq!(
+            recv_packet(&master).await,
+            build_tagged(TAG_RPTCL, test_dmr_id())
+        );
+    }
+
+    #[tokio::test]
+    async fn end_session_drain_bounded_when_sender_held() {
+        const SHORT_BUDGET: Duration = Duration::from_millis(50);
+        let (master, bridge) = socket_pair().await;
+        // A held sender never closes: only the budget ends the drain.
+        let (out_tx, mut out_rx) = outbound::channel(8);
+        let term_pkt = [0x22u8; DMRD_PACKET_SIZE];
+        out_tx.send_control(term_pkt).unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        tokio::time::timeout(
+            END_SESSION_RECV_TIMEOUT,
+            end_session(&bridge, test_dmr_id(), &mut out_rx, &cancel, SHORT_BUDGET),
+        )
+        .await
+        .expect("drain must honor its budget");
+
+        assert_eq!(recv_packet(&master).await, term_pkt);
+        assert_eq!(
+            recv_packet(&master).await,
+            build_tagged(TAG_RPTCL, test_dmr_id())
         );
     }
 }

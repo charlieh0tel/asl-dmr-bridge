@@ -27,6 +27,14 @@ use tracing_subscriber::EnvFilter;
 /// small slack.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Upper bound on how long the outbound consumers (Homebrew session,
+/// USRP tx) keep forwarding after cancel so voice_task's on_shutdown
+/// terminator and unkey reach the peers.  Normally ends early when
+/// voice_task drops its senders; the bound only guards against a
+/// sender that never closes.  Same vocoder-stall budget as
+/// `SHUTDOWN_TIMEOUT`.
+const SHUTDOWN_DRAIN: Duration = SHUTDOWN_TIMEOUT;
+
 use crate::cli::Args;
 use crate::config::Network;
 use crate::config::VocoderBackend;
