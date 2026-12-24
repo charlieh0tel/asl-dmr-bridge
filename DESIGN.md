@@ -397,6 +397,10 @@ TxTail block RX.
   `ENDED_STREAM_HOLDOFF` (2 s), in any state, so voice reordered
   behind a terminator cannot start a phantom call.  Not after a
   stream timeout: a resumed stream is live.
+- Voice behind the last seq (late or duplicate; wrapping delta >=
+  `SEQ_BEHIND`, half the u8 space) is dropped, not decoded, and does
+  not move `last_seq`, so a reordered burst cannot rewind it into a
+  phantom gap.
 - Seq gap past `GAP_BOUNDARY_PACKETS` within a stream: play out the
   decoder tail (no unkey; same stream), then reset the decoder.
 - Ignored in Tx.

@@ -403,6 +403,46 @@ async fn rx_seq_gap_counts_dropped_ambe_frames() {
     assert_eq!(dropped, FRAMES_PER_BURST * usize::from(LOST_PACKETS));
 }
 
+/// Feed voice bursts on one stream with the given seqs; return the
+/// audio frames and the dropped-frame count reported to stats.
+async fn rx_voice_seqs(seqs: &[u8]) -> (Vec<AudioFrame>, usize) {
+    let (mut m, mut audio_rx, mut stats_rx) = make_machine_with_stats();
+    let mut frames = Vec::new();
+    for &seq in seqs {
+        m.on_dmrd(&Dmrd {
+            seq,
+            ..voice_dmrd(0x71)
+        })
+        .await;
+        frames.extend(std::iter::from_fn(|| audio_rx.try_recv().ok()));
+    }
+    let dropped = std::iter::from_fn(|| stats_rx.try_recv().ok())
+        .map(|e| match e {
+            StatsEvent::Drop { frames, .. } => usize::try_from(frames).unwrap(),
+            _ => 0,
+        })
+        .sum();
+    (frames, dropped)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rx_reordered_voice_dropped_without_rewind() {
+    // s, s+2, s+1, s+3: s+2 fills one lost burst; late s+1 is dropped
+    // and does not rewind last_seq, so s+3 is in order (no 2nd gap).
+    const S: u8 = 254;
+    let (frames, dropped) =
+        rx_voice_seqs(&[S, S.wrapping_add(2), S.wrapping_add(1), S.wrapping_add(3)]).await;
+    assert_eq!(dropped, FRAMES_PER_BURST);
+    assert_eq!(frames.len(), FRAMES_PER_BURST * 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rx_duplicate_voice_dropped() {
+    let (frames, dropped) = rx_voice_seqs(&[5, 5, 6]).await;
+    assert_eq!(dropped, 0);
+    assert_eq!(frames.len(), FRAMES_PER_BURST * 2);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rx_terminator_enters_hang() {
     let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
