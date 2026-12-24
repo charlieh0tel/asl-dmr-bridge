@@ -510,6 +510,12 @@ headroom and pacers drain promptly.  If either appears in
 production, the consumer (usrp::tx_task or homebrew_client) is
 stalled.  Investigate before dismissing.
 
+DMRD ingress is the same: `homebrew_client::keepalive_loop` hands
+inbound DMRD to voice_task with `try_send` and drops on full ("DMRD
+rx: voice_task channel full").  Blocking there would stall MSTPONG
+handling and pings behind a stalled codec, and the session would
+drop on missed pongs.
+
 The audio-tx side uses `mpsc::Sender::try_reserve_many` to reserve
 all three voice-burst slots atomically: a partial burst would
 produce an audible 20 ms gap mid-60 ms, so we drop the whole burst

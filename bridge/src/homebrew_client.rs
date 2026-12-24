@@ -531,8 +531,15 @@ async fn keepalive_loop(
                             dtype_vseq = pkt.dtype_vseq,
                             "DMRD rx"
                         );
-                        if dmrd_tx.send(pkt).await.is_err() {
-                            return Ok(());
+                        // try_send, not send().await: a stalled
+                        // voice_task must not stall pong handling and
+                        // pings, or the session drops on missed pongs.
+                        match dmrd_tx.try_send(pkt) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                warn!("DMRD rx: voice_task channel full, dropping packet");
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
                         }
                     }
                     InboundEvent::DmrdParseError(e) => {
@@ -710,10 +717,9 @@ mod tests {
         assert!(matches!(classify(b"GARBAGE"), InboundEvent::Unknown));
     }
 
-    #[test]
-    fn classify_dmrd_valid() {
-        // Minimal 53-byte DMRD: 4-byte tag + 49-byte payload.
-        let mut pkt = Vec::with_capacity(53);
+    /// Minimal 53-byte DMRD: 4-byte tag + 49-byte payload.
+    fn minimal_dmrd() -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(DMRD_PACKET_SIZE);
         pkt.extend_from_slice(b"DMRD");
         pkt.push(0); // seq
         pkt.extend_from_slice(&[0, 0, 1]); // src_id
@@ -722,7 +728,12 @@ mod tests {
         pkt.push(0); // flags
         pkt.extend_from_slice(&[0, 0, 0, 0]); // stream_id
         pkt.extend_from_slice(&[0u8; 33]); // dmr_data
-        assert!(matches!(classify(&pkt), InboundEvent::Dmrd(_)));
+        pkt
+    }
+
+    #[test]
+    fn classify_dmrd_valid() {
+        assert!(matches!(classify(&minimal_dmrd()), InboundEvent::Dmrd(_)));
     }
 
     #[test]
@@ -959,6 +970,38 @@ mod tests {
             .map(|p| p.to_vec())
             .collect();
         assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn keepalive_loop_drops_dmrd_when_voice_channel_full() {
+        // A full voice_task channel must not block the loop: the
+        // MSTNAK behind the DMRD packets is still handled.
+        let (config, master, bridge) = keepalive_rig().await;
+        let to = bridge.local_addr().unwrap();
+        for _ in 0..2 {
+            master.send_to(&minimal_dmrd(), to).await.unwrap();
+        }
+        master.send_to(b"MSTNAK\x00\x12\xD6\x87", to).await.unwrap();
+        // Capacity 1, never drained: the second DMRD finds it full.
+        let (dmrd_tx, _dmrd_rx) = mpsc::channel(1);
+        let (_dmrd_out_tx, mut dmrd_out_rx) = outbound::channel(8);
+
+        let result = tokio::time::timeout(
+            END_SESSION_RECV_TIMEOUT,
+            keepalive_loop(
+                &bridge,
+                &config,
+                &dmrd_tx,
+                &mut dmrd_out_rx,
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("keepalive_loop blocked on a full DMRD channel");
+        assert!(
+            matches!(result, Err(NetworkError::MasterNak { stage: "keepalive" })),
+            "got {result:?}"
+        );
     }
 
     #[tokio::test]
