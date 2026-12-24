@@ -73,6 +73,9 @@ pub enum TerminationReason {
     StreamTimeout,
     /// TX call hit `tx_timeout` with no unkey.
     TxTimeout,
+    /// TX keyed FM audio stopped for `fm_idle_timeout` with no unkey
+    /// (unkey lost in transit or FM peer restarted).
+    FmIdleTimeout,
     /// Bridge cancellation (SIGINT / SIGTERM / fatal error in a
     /// sibling task).
     Shutdown,
@@ -87,6 +90,7 @@ impl TerminationReason {
             TerminationReason::Normal => "normal",
             TerminationReason::StreamTimeout => "stream_timeout",
             TerminationReason::TxTimeout => "tx_timeout",
+            TerminationReason::FmIdleTimeout => "fm_idle_timeout",
             TerminationReason::Shutdown => "shutdown",
             TerminationReason::NetworkReset => "network_reset",
         }

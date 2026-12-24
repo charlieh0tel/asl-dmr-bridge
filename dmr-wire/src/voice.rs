@@ -212,6 +212,10 @@ pub struct VoiceConfig {
     pub hang_time: Duration,
     pub stream_timeout: Duration,
     pub tx_timeout: Duration,
+    /// Max gap in keyed FM audio before a TX call ends as if unkeyed,
+    /// covering a lost USRP unkey.  Also clears a TX lockout once FM
+    /// audio has been absent this long (the stuck key was released).
+    pub fm_idle_timeout: Duration,
     /// How long codec work may continue after cancel, so `on_shutdown`
     /// can encode / decode the final partial burst and flush codec
     /// lookahead.  Past it, codec calls return `Cancelled` and the
@@ -299,6 +303,10 @@ pub async fn voice_task(
     // DMR side, unkey + Clear metadata on the FM side.  A bare `return`
     // here would strand peers mid-call -- the FM repeater stays keyed,
     // and BM never sees the LC terminator.
+    //
+    // Timeouts are polled after the inputs: after a stall (slow codec
+    // call) the queued input must be handled before judging the
+    // stream idle, or a backlog of keyed audio would end TX.
     loop {
         let deadline = m.deadline();
         tokio::select! {
@@ -308,7 +316,6 @@ pub async fn voice_task(
                 let Some(event) = event else { break };
                 m.on_control(event).await;
             }
-            _ = tokio::time::sleep_until(deadline) => m.on_timeout().await,
             pkt = dmrd_rx.recv() => {
                 let Some(pkt) = pkt else { break };
                 m.on_dmrd(&pkt).await;
@@ -317,6 +324,7 @@ pub async fn voice_task(
                 let Some(frame) = frame else { break };
                 m.on_audio(&frame).await;
             }
+            _ = tokio::time::sleep_until(deadline) => m.on_timeout().await,
         }
     }
     m.on_shutdown().await;
