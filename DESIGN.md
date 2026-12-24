@@ -571,9 +571,13 @@ stalled.  Investigate before dismissing.
 
 DMRD ingress is the same: `homebrew_client::keepalive_loop` hands
 inbound DMRD to voice_task with `try_send` and drops on full ("DMRD
-rx: voice_task channel full").  Blocking there would stall MSTPONG
-handling and pings behind a stalled codec, and the session would
-drop on missed pongs.
+rx: voice_task channel full", warned once per run of consecutive
+drops, with the run's count when it ends).  Blocking there would
+stall MSTPONG handling and pings behind a stalled codec, and the
+session would drop on missed pongs.  Each drop is counted as
+`dmrd_in_drops` in the stats heartbeat / summary, apart from the
+per-direction frame `drops` (a dropped mid-stream voice packet is
+also counted there, via the RX seq gap it leaves).
 
 The audio-tx side uses `mpsc::Sender::try_reserve_many` to reserve
 all three voice-burst slots atomically: a partial burst would

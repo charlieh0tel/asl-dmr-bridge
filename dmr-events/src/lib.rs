@@ -98,7 +98,7 @@ impl TerminationReason {
 }
 
 /// Stats events emitted by the voice task at every call boundary and
-/// per voice frame.  The bridge layer aggregates these into cumulative
+/// per voice frame, and by the transports on ingress drops.  The bridge layer aggregates these into cumulative
 /// counters + per-call summary logs (see `bridge/src/stats.rs`).
 ///
 /// Channel is bounded; the producer (voice task) `try_send`s and
@@ -127,6 +127,11 @@ pub enum StatsEvent {
         dir: CallDirection,
         reason: TerminationReason,
     },
+    /// One inbound DMRD packet dropped before reaching the voice task
+    /// (its channel was full).  Counted apart from `Drop`: a dropped
+    /// voice packet mid-stream also shows up as an RX seq gap, which
+    /// the voice task reports as `Drop` frames.
+    DmrdInDrop,
 }
 
 #[cfg(test)]
