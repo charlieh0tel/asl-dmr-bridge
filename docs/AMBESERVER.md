@@ -24,7 +24,8 @@ ambeserver --backend neural   --model-path path/to/model.onnx
   backend) to skip line garbage and stale replies.  A request the
   chip doesn't answer within 100 ms (voice) / 2 s (control) is
   logged and left unanswered, so the client times out as on packet
-  loss.
+  loss.  Unparseable client requests are dropped unanswered (not
+  relayed), warned once per run of consecutive drops.
 
 - **dynarmic**: in-process software vocoder.  ambeserver fabricates
   the chip's responses for control packets (`RESET` -> `READY`,
