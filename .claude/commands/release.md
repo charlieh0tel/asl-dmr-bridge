@@ -50,10 +50,11 @@ merged commit (see RELEASING.md step 7).
 
 Build the whole workspace first: the deb ships the ambeserver,
 ambe-tool and usrp-tool binaries too, which `cargo deb -p` alone
-would not rebuild.
+would not rebuild.  Default features only, matching the deb CI
+publishes.
 
 ```
-cargo build --release --workspace --features dynarmic,neural
+cargo build --release --workspace
 cargo deb -p asl-dmr-bridge --no-build
 ```
 
