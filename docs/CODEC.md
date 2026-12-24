@@ -56,9 +56,18 @@ in native Rust using faer.  This is the recommended path for aarch64
 (RPi4) deployments.  The `onnx` step runs the full decoder step
 through tract.
 
+**FEC and frame loss**: received frames are Golay-corrected (C0
+Golay(24,12), C1 Golay(23,12), as mbelib).  A lost frame, a frame
+with uncorrectable C0 or more than 3 corrected bit errors, or an
+erasure code (b0 120-123) is concealed by repeating the last good
+frame at falling gain for up to 3 frames, then muting (mbelib's
+limit).
+
 **Special-frame bypass**: AMBE+2 b0 values >= 120 (erasure 120-123,
-silence 124, tone 125-127) bypass the synthesis network and output
-near-silence directly.  This prevents vocoder artifacts during
-DMR hang / idle frames.
+silence 124-125, tone 126-127) bypass the synthesis network and
+output silence.  This prevents vocoder artifacts during DMR hang /
+idle frames; tones are not synthesized.  Transitions into and out of
+silence, and concealment gain steps, ramp over 5 ms so they don't
+click.
 
 No legal advice offered regarding the models.

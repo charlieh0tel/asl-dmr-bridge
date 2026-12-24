@@ -151,10 +151,9 @@ impl Encoder for DynarmicVocoder {
 
 impl Decoder for DynarmicVocoder {
     fn decode(&mut self, frame: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
-        // Erasure: feed the channel-coded frame-repeat sentinel; the
-        // emulated firmware emits its predictor's frame-repeat (the
-        // prior synthesized frame again).  Matches the trait contract
-        // for chip backends.
+        // Erasure: feed `SILENCE_FRAME` (b0=124); the emulated
+        // firmware conceals (measured: about 3 repeats of the prior
+        // frame, then mute).
         let coded = frame.copied().unwrap_or(*SILENCE_FRAME);
         let _g = lock();
         let mut pcm = [0i16; PCM_SAMPLES];
