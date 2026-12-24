@@ -818,7 +818,7 @@ async fn rx_new_stream_header_ends_old_call_first() {
     m.on_dmrd(&header_dmrd(0x31)).await;
     m.on_dmrd(&voice_dmrd(0x31)).await;
     let _ = expect_call(&mut metadata_rx);
-    silence_active_rx(&mut m);
+    // No silence needed: a header takes over a live stream at once.
     m.on_dmrd(&header_dmrd(0x32)).await;
     assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x32));
     assert_tail_precedes_unkey(&mut audio_rx, 0x31);
@@ -1382,6 +1382,29 @@ async fn rx_other_stream_takes_over_after_silence() {
     m.on_dmrd(&voice_dmrd(0x52)).await;
     assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x52));
     assert_eq!(count_call_starts(&mut stats_rx), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rx_other_stream_header_takes_over_live_stream() {
+    // One switch, then the old stream's voice is locked out.
+    let (mut m, _audio_rx, mut stats_rx) = make_machine_with_stats();
+    m.on_dmrd(&voice_dmrd(0x51)).await;
+    m.on_dmrd(&header_dmrd(0x52)).await;
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x52));
+    m.on_dmrd(&voice_dmrd(0x51)).await;
+    m.on_dmrd(&voice_dmrd(0x52)).await;
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x52));
+    assert_eq!(count_call_starts(&mut stats_rx), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rx_ended_stream_header_ignored() {
+    let (mut m, _audio_rx, mut stats_rx) = make_machine_with_stats();
+    m.on_dmrd(&header_dmrd(0x61)).await;
+    m.on_dmrd(&terminator_dmrd(0x61)).await;
+    m.on_dmrd(&header_dmrd(0x61)).await;
+    assert!(matches!(m.state, PttState::RxHang(_)));
+    assert_eq!(count_call_starts(&mut stats_rx), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

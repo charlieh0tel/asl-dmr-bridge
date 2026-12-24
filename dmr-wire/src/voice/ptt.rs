@@ -576,9 +576,11 @@ impl PttMachine {
 
     /// Route an inbound header or voice burst by stream.  Drops late
     /// packets of a recently ended stream and, while the active
-    /// stream is live (`STREAM_LOCK`), packets of any other.  Past
-    /// that, a different stream takes over: the active call ends so
-    /// the new one starts clean.
+    /// stream is live (`STREAM_LOCK`), voice of any other.  A header
+    /// from another stream, or its voice past the lock, takes over:
+    /// the active call ends so the new one starts clean.  Headers skip
+    /// the lock so a call following a lost terminator loses no audio;
+    /// contention then costs one switch, not one per burst.
     async fn route_rx_stream(&mut self, pkt: &Dmrd) -> RxRoute {
         let now = Instant::now();
         if self
@@ -595,7 +597,9 @@ impl PttMachine {
         if rx.stream_id == pkt.stream_id {
             return RxRoute::Active;
         }
-        if now < rx.last_voice + STREAM_LOCK {
+        let header =
+            pkt.frame_type == FrameType::DataSync && pkt.dtype_vseq == DATA_TYPE_VOICE_HEADER;
+        if !header && now < rx.last_voice + STREAM_LOCK {
             debug!(
                 active = rx.stream_id,
                 other = pkt.stream_id,
