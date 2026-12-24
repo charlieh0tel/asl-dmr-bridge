@@ -117,8 +117,17 @@ Unkey (PTT release): header-only packet with keyup=0, no audio payload.
 
 No existing Rust crate implements this protocol. See `bridge/src/usrp.rs`.
 
+DMR->FM pacing: `tx_task` sends voice frames on an absolute 20 ms
+schedule.  Each stream's first frame waits `tx_prefill_frames`
+intervals so the queue holds a cushion against DMR's 3-frames-per-
+60-ms burst delivery; slight lateness is made up from the schedule,
+but a frame more than one interval late (a stall) re-anchors the
+schedule at now instead of bursting the backlog.  Control frames
+(unkey) end the stream.  On shutdown pacing stops and the queue
+drains unpaced.
+
 Configuration: `local_host`, `local_port`, `remote_host`, `remote_port`,
-`byte_swap` (for cross-endian peers).
+`byte_swap` (for cross-endian peers), `tx_prefill_frames`.
 
 ---
 

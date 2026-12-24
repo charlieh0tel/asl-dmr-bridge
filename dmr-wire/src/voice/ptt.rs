@@ -77,8 +77,9 @@ const SEQ_BEHIND: u8 = 128;
 
 /// A single encode or decode call that takes longer than this
 /// will be logged at WARN level.  Even moderate overruns accumulate
-/// into audible gaps: usrp tx_task paces from its last deadline, so
-/// a late frame plays late and the shortfall is never made up.
+/// into audible gaps: usrp tx_task's prefill absorbs a little
+/// lateness, but past that it re-anchors its pacing clock on the late
+/// frame, so the shortfall plays as a gap and is never made up.
 const TRANSCODE_BUDGET: Duration = Duration::from_millis(20);
 
 /// Bursts in a DMR voice superframe.
