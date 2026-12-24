@@ -454,14 +454,11 @@ pub(crate) struct NeuralDecoderConfig {
     pub(crate) sample_temperature: Option<f32>,
 }
 
+/// Default for both halves: the in-process models, which need no
+/// hardware and no W+X memory (unlike dynarmic).
 #[cfg(feature = "neural")]
-fn default_neural_encoder_backend() -> NeuralHalf {
+fn default_neural_half() -> NeuralHalf {
     NeuralHalf::Neural
-}
-
-#[cfg(feature = "neural")]
-fn default_neural_decoder_backend() -> NeuralHalf {
-    NeuralHalf::Dynarmic
 }
 
 /// Neural vocoder configuration (`[vocoder.neural]`).  Both directions
@@ -472,10 +469,10 @@ fn default_neural_decoder_backend() -> NeuralHalf {
 #[serde(deny_unknown_fields)]
 pub(crate) struct NeuralVocoderConfig {
     /// Encoder backend; defaults to `neural`.
-    #[serde(default = "default_neural_encoder_backend")]
+    #[serde(default = "default_neural_half")]
     pub(crate) encoder_backend: NeuralHalf,
-    /// Decoder backend; defaults to `dynarmic`.
-    #[serde(default = "default_neural_decoder_backend")]
+    /// Decoder backend; defaults to `neural`.
+    #[serde(default = "default_neural_half")]
     pub(crate) decoder_backend: NeuralHalf,
     /// ONNX model path; required when `encoder_backend = "neural"`.
     pub(crate) encoder_model_path: Option<std::path::PathBuf>,

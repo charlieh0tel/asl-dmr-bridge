@@ -883,6 +883,7 @@ mod tests {
         assert_eq!(total, 49);
     }
 
+    #[cfg(feature = "dynarmic")]
     #[test]
     fn silence_sentinel_decodes_to_silence() {
         // The decoder must honor b0=124 and emit ~zero PCM from a

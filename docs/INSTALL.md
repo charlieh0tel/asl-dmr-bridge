@@ -2,7 +2,21 @@
 
 Tagged releases publish amd64 + arm64 `.deb` artifacts under
 [GitHub releases](https://github.com/charlieh0tel/asl-dmr-bridge/releases).
-Local build: `cargo deb -p asl-dmr-bridge`.
+
+## Local build
+
+The deb ships binaries from several workspace crates, so build the
+whole workspace first; `cargo deb -p asl-dmr-bridge` alone rebuilds
+only the bridge and packages whatever stale `ambeserver` / `ambe-tool`
+/ `usrp-tool` binaries are in `target/release`:
+
+```
+cargo build --release --workspace
+cargo deb -p asl-dmr-bridge --no-build
+```
+
+Add `--features asl-dmr-bridge/dynarmic` to the `cargo build` for the
+dynarmic backend (see below).
 
 ## What's package-specific
 
@@ -44,11 +58,15 @@ The `step = "native_gru"` kernel (default) runs the GRU in native Rust and
 is the recommended path on aarch64.  Rollback: change both paths to
 `decoder-h128-v5-weights`.
 
-## dynarmic backend: W+X drop-in required
+## dynarmic backend: source build + W+X drop-in required
 
-The `dynarmic` vocoder backend requires write+execute memory mappings for its
-JIT code cache.  The shipped unit has `MemoryDenyWriteExecute=yes` which
-blocks this.  A ready-made drop-in ships at:
+The pre-built `.deb` does not include the `dynarmic` backend
+(`backend = "dynarmic"` or `encoder_backend`/`decoder_backend =
+"dynarmic"`); build from source with `--features dynarmic` (see
+[Local build](#local-build)).  It also requires write+execute memory
+mappings for its JIT code cache.  The shipped unit has
+`MemoryDenyWriteExecute=yes`, which blocks this (the bridge dies with
+SIGSEGV at startup).  A ready-made drop-in ships at:
 
 ```
 /usr/share/doc/asl-dmr-bridge/examples/allow-wx.conf

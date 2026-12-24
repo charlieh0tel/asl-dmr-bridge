@@ -139,7 +139,7 @@ decoder).  Backends:
 - **neural** (feature-gated): tract-loaded ONNX encoder + configurable
   decoder.  Encoder and decoder are independently selected by
   `encoder_backend` / `decoder_backend` under `[vocoder.neural]`
-  (defaults: encoder `neural`, decoder `dynarmic`).  When
+  (defaults: both `neural`).  When
   `decoder_backend = "neural"`, a `[vocoder.neural.decoder]` sub-section
   specifies the model split directory, GRU weight directory, and step
   kernel (`native_gru` or `onnx`).  `warm_cache()` defers dynarmic JIT

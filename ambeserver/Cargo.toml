@@ -13,7 +13,7 @@ thumbdv = ["dep:serialport"]
 # Software vocoder backends.  `neural` implies dynarmic because the
 # neural backend's decode delegates to dynarmic.
 dynarmic = ["ambe/dynarmic"]
-neural = ["ambe/neural"]
+neural = ["ambe/neural", "dynarmic"]
 
 [dependencies]
 ambe.workspace = true
