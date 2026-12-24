@@ -7,6 +7,7 @@
 //! transitions.  Tests construct a `PttMachine` directly and drive
 //! events without spinning up the full select loop.
 
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -49,6 +50,7 @@ use crate::sync::build_emb_section;
 use crate::sync::build_null_emb;
 use crate::talker_alias;
 
+use super::BURST_INTERVAL;
 use super::ControlEvent;
 use super::DATA_TYPE_VOICE_HEADER;
 use super::DATA_TYPE_VOICE_TERMINATOR;
@@ -99,6 +101,9 @@ pub(crate) struct TxCall {
     pub(crate) started: Instant,
     /// When keyed FM audio last arrived; drives `fm_idle_timeout`.
     pub(crate) last_audio: Instant,
+    /// When the last burst slot (header or voice) was queued; the
+    /// end-of-call tail is paced from here.
+    pub(crate) last_burst: Instant,
     /// Pre-encoded embedded-LC fragment sets cycled across
     /// superframes.  At minimum one entry (the voice LC); when the
     /// configured callsign fits as a Talker Alias header, a second
@@ -113,11 +118,30 @@ pub(crate) struct TxCall {
     pub(crate) superframe_idx: u32,
 }
 
+/// Encoded voice burst plus its per-frame transcode times (stats).
+type VoiceBurst = ([u8; PACKET_SIZE], [Duration; FRAMES_PER_BURST]);
+
+/// A TX call that has ended (unkey or timeout) whose remaining voice
+/// bursts and terminator are released one per `BURST_INTERVAL`, so
+/// the tail reaches the network at on-air rate rather than as a clump.
+pub(crate) struct TxTail {
+    stream_id: u32,
+    /// Encoded bursts still to queue: the silence-padded partial
+    /// burst, then the encoder's lookahead tail.
+    voice: VecDeque<VoiceBurst>,
+    /// Queued after the last voice burst; ends the tail.
+    terminator: [u8; PACKET_SIZE],
+    /// When the next packet is due.
+    pub(crate) next_send: Instant,
+    reason: TerminationReason,
+}
+
 pub(crate) enum PttState {
     Idle,
     Rx(RxCall),
     RxHang(Instant),
     Tx(TxCall),
+    TxTail(TxTail),
 }
 
 /// Best-effort stats producer.  `None` channel means stats are
@@ -340,6 +364,7 @@ impl PttMachine {
             PttState::RxHang(dl) => *dl,
             PttState::Tx(tx) => (tx.started + self.config.tx_timeout)
                 .min(tx.last_audio + self.config.fm_idle_timeout),
+            PttState::TxTail(tail) => tail.next_send,
             PttState::Idle => Instant::now() + Duration::from_secs(3600),
         }
     }
@@ -690,10 +715,11 @@ impl PttMachine {
     }
 
     /// End of a TX call: encode the partial burst (silence-padded),
-    /// then emit the encoder's lookahead tail, if any, as further
-    /// bursts padded with the AMBE silence frame.  All before the
-    /// caller's terminator.
-    async fn flush_tx(&mut self, tx: &mut TxCall) {
+    /// then the encoder's lookahead tail, if any, as further bursts
+    /// padded with the AMBE silence frame.  Returns them in wire
+    /// order, all to precede the caller's terminator.
+    async fn flush_tx(&mut self, tx: &mut TxCall) -> VecDeque<VoiceBurst> {
+        let mut bursts = VecDeque::new();
         if !tx.pcm_buf.is_empty() {
             tx.pcm_buf.resize(FRAMES_PER_BURST, SILENCE);
             let pcm: [PcmFrame; FRAMES_PER_BURST] = tx.pcm_buf[..FRAMES_PER_BURST]
@@ -704,7 +730,7 @@ impl PttMachine {
                 self.record_tx_frame(frame);
             }
             match self.build_tx_voice(&pcm, tx).await {
-                Some((pkt, times)) => self.try_send_voice_dmrd(pkt, times, "tx_flush_voice"),
+                Some(burst) => bursts.push_back(burst),
                 None => self.drop_burst_fm_to_dmr(),
             }
         }
@@ -718,11 +744,11 @@ impl PttMachine {
             Ok(tail) => tail,
             Err(e) => {
                 warn!(stream_id = tx.stream_id, "encoder flush: {e}");
-                return;
+                return bursts;
             }
         };
         if tail.is_empty() {
-            return;
+            return bursts;
         }
         let per_frame = t0.elapsed() / u32::try_from(tail.len()).unwrap_or(u32::MAX);
         for chunk in tail.chunks(FRAMES_PER_BURST) {
@@ -732,22 +758,54 @@ impl PttMachine {
                 self.diag.record_tx_ambe(frame);
             }
             let pkt = self.build_voice_burst(&ambe, tx);
-            self.try_send_voice_dmrd(pkt, [per_frame; FRAMES_PER_BURST], "tx_flush_tail");
+            bursts.push_back((pkt, [per_frame; FRAMES_PER_BURST]));
+        }
+        bursts
+    }
+
+    /// End a TX call: encode what is left and build the terminator.
+    /// The caller paces the returned tail (`PttState::TxTail`) or
+    /// releases it at once (`drain_tx_tail`).
+    async fn end_tx_call(&mut self, mut tx: TxCall, reason: TerminationReason) -> TxTail {
+        let voice = self.flush_tx(&mut tx).await;
+        TxTail {
+            stream_id: tx.stream_id,
+            voice,
+            terminator: self.build_tx_terminator(&mut tx),
+            // Next burst slot after the last one queued, or now if
+            // that slot has passed (e.g. FM-idle end).
+            next_send: (tx.last_burst + BURST_INTERVAL).max(Instant::now()),
+            reason,
         }
     }
 
-    /// End a TX call: flush, terminator, call-end bookkeeping.
-    async fn end_tx_call(&mut self, mut tx: TxCall, reason: TerminationReason) {
-        self.flush_tx(&mut tx).await;
-        let term = self.build_tx_terminator(&mut tx);
+    /// Queue the tail's next packet.  Returns `true` once that was
+    /// the terminator.
+    fn release_tail_packet(&self, tail: &mut TxTail) -> bool {
+        if let Some((pkt, times)) = tail.voice.pop_front() {
+            self.try_send_voice_dmrd(pkt, times, "tx_tail_voice");
+            return false;
+        }
         info!(
-            stream_id = tx.stream_id,
-            reason = reason.as_str(),
+            stream_id = tail.stream_id,
+            reason = tail.reason.as_str(),
             "TX terminator"
         );
-        self.send_control_dmrd(term, "tx_terminator");
-        self.stats.call_end(CallDirection::FmToDmr, reason);
-        self.on_tx_call_end(tx.stream_id);
+        self.send_control_dmrd(tail.terminator, "tx_terminator");
+        true
+    }
+
+    /// Call-end bookkeeping once the terminator is queued.
+    fn finish_tx_tail(&mut self, tail: &TxTail) {
+        self.stats.call_end(CallDirection::FmToDmr, tail.reason);
+        self.on_tx_call_end(tail.stream_id);
+    }
+
+    /// Release the rest of the tail unpaced: on shutdown (drains must
+    /// finish within budget) or when the next over keys up.
+    fn drain_tx_tail(&mut self, mut tail: TxTail) {
+        while !self.release_tail_packet(&mut tail) {}
+        self.finish_tx_tail(&tail);
     }
 
     // --- Event handlers ---
@@ -759,17 +817,32 @@ impl PttMachine {
     }
 
     async fn on_network_reset(&mut self) {
-        let PttState::Tx(tx) = self.take_state() else {
-            return;
+        // The prior session's queued DMRD is gone; what remains of a
+        // TX call (or its tail) would reach the new session headerless.
+        let stream_id = match self.take_state() {
+            PttState::Tx(tx) => {
+                warn!(
+                    stream_id = tx.stream_id,
+                    buffered_pcm = tx.pcm_buf.len(),
+                    "Homebrew session reset during TX; restarting call on next audio"
+                );
+                tx.stream_id
+            }
+            PttState::TxTail(tail) => {
+                warn!(
+                    stream_id = tail.stream_id,
+                    "Homebrew session reset during TX tail; tail dropped"
+                );
+                tail.stream_id
+            }
+            other => {
+                self.state = other;
+                return;
+            }
         };
-        warn!(
-            stream_id = tx.stream_id,
-            buffered_pcm = tx.pcm_buf.len(),
-            "Homebrew session reset during TX; restarting call on next audio"
-        );
         self.stats
             .call_end(CallDirection::FmToDmr, TerminationReason::NetworkReset);
-        self.on_tx_call_end(tx.stream_id);
+        self.on_tx_call_end(stream_id);
     }
 
     pub(crate) async fn on_dmrd(&mut self, pkt: &Dmrd) {
@@ -779,7 +852,7 @@ impl PttMachine {
         if !matches_config(pkt, &self.config) {
             return;
         }
-        if matches!(self.state, PttState::Tx(_)) {
+        if matches!(self.state, PttState::Tx(_) | PttState::TxTail(_)) {
             return;
         }
 
@@ -947,7 +1020,8 @@ impl PttMachine {
                 let PttState::Tx(tx) = self.take_state() else {
                     unreachable!("just matched Tx");
                 };
-                self.end_tx_call(tx, TerminationReason::Normal).await;
+                self.state =
+                    PttState::TxTail(self.end_tx_call(tx, TerminationReason::Normal).await);
             }
             return;
         }
@@ -968,6 +1042,16 @@ impl PttMachine {
 
         if matches!(self.state, PttState::Rx(_) | PttState::RxHang(_)) {
             return;
+        }
+
+        // Next over keyed up while the last one's tail is still being
+        // paced out: release the rest now so the new call starts
+        // without dropping its first audio.
+        if matches!(self.state, PttState::TxTail(_)) {
+            let PttState::TxTail(tail) = self.take_state() else {
+                unreachable!("just matched TxTail");
+            };
+            self.drain_tx_tail(tail);
         }
 
         if matches!(self.state, PttState::Idle) {
@@ -998,6 +1082,7 @@ impl PttMachine {
                 pcm_buf: Vec::with_capacity(FRAMES_PER_BURST),
                 started: now,
                 last_audio: now,
+                last_burst: now,
                 lc_rotation,
                 superframe_idx: 0,
             };
@@ -1039,6 +1124,7 @@ impl PttMachine {
             for frame in &pcm {
                 self.record_tx_frame(frame);
             }
+            tx.last_burst = now;
             let vseq = tx.vseq;
             match self.build_tx_voice(&pcm, &mut tx).await {
                 Some((pkt, times)) => {
@@ -1072,14 +1158,31 @@ impl PttMachine {
                         "TX timeout; locking out TX until unkey or FM idle"
                     );
                     self.tx_lockout = Some(now);
-                    self.end_tx_call(tx, TerminationReason::TxTimeout).await;
+                    self.state =
+                        PttState::TxTail(self.end_tx_call(tx, TerminationReason::TxTimeout).await);
                 } else if now >= tx.last_audio + self.config.fm_idle_timeout {
                     // Unkey lost (UDP drop, FM peer restart): end the
                     // call normally, no lockout.
                     warn!(stream_id = tx.stream_id, "FM audio stopped without unkey");
-                    self.end_tx_call(tx, TerminationReason::FmIdleTimeout).await;
+                    self.state = PttState::TxTail(
+                        self.end_tx_call(tx, TerminationReason::FmIdleTimeout).await,
+                    );
                 } else {
                     self.state = PttState::Tx(tx);
+                }
+            }
+            PttState::TxTail(mut tail) => {
+                let now = Instant::now();
+                if now < tail.next_send {
+                    self.state = PttState::TxTail(tail);
+                } else if self.release_tail_packet(&mut tail) {
+                    self.finish_tx_tail(&tail);
+                } else {
+                    // Anchored on schedule so wake-up jitter does not
+                    // accumulate, but never in the past: a late wake
+                    // must not release the rest as a clump.
+                    tail.next_send = (tail.next_send + BURST_INTERVAL).max(now);
+                    self.state = PttState::TxTail(tail);
                 }
             }
             PttState::Idle => {}
@@ -1101,9 +1204,12 @@ impl PttMachine {
                 // make sure the FM peer ends up unkeyed.
                 let _ = self.audio_tx.send(make_unkey_frame(None)).await;
             }
+            // Unpaced: the consumers' drains are time-bounded.
             PttState::Tx(tx) => {
-                self.end_tx_call(tx, TerminationReason::Shutdown).await;
+                let tail = self.end_tx_call(tx, TerminationReason::Shutdown).await;
+                self.drain_tx_tail(tail);
             }
+            PttState::TxTail(tail) => self.drain_tx_tail(tail),
             PttState::Idle => {}
         }
     }

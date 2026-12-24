@@ -4,8 +4,8 @@
 //! with a single `Codec`.  PTT state determines direction;
 //! only one can be active at a time.
 //!
-//! States: Idle -> Rx -> RxHang -> Idle, or Idle -> Tx -> Idle.
-//! RX and RxHang block TX.  TX blocks RX.
+//! States: Idle -> Rx -> RxHang -> Idle, or Idle -> Tx -> TxTail ->
+//! Idle.  RX and RxHang block TX.  TX and TxTail block RX.
 //!
 //! `PttMachine` and the per-state types live in the `ptt` submodule;
 //! this file holds the public surface (`Direction`, `VoiceConfig`,
@@ -47,6 +47,10 @@ mod ptt;
 const DATA_TYPE_VOICE_HEADER: u8 = 1;
 const DATA_TYPE_VOICE_TERMINATOR: u8 = 2;
 const FRAMES_PER_BURST: usize = 3;
+/// Duration of one 160-sample PCM / AMBE frame at 8 kHz, in ms.
+const FRAME_MS: u64 = 20;
+/// On-air duration of one DMR voice burst.
+const BURST_INTERVAL: Duration = Duration::from_millis(FRAME_MS * FRAMES_PER_BURST as u64);
 const SILENCE: PcmFrame = [0i16; PCM_SAMPLES];
 
 /// Out-of-band control messages for `voice_task`.
