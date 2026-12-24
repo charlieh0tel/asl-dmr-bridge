@@ -256,14 +256,6 @@ pub struct PttDiagnostics {
     pub pcm_record_dir: Option<std::path::PathBuf>,
 }
 
-/// Audio-policy knobs for `PttMachine`.  Affect what hits the wire.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PttPolicy {
-    /// Apply the FM->DMR pre-encode voice-band filter; resets on TX
-    /// call start.  Backend-agnostic.
-    pub pre_encode_filter: bool,
-}
-
 // --- Main task ---
 
 /// The codec became unusable (a codec call panicked); `voice_task`
@@ -292,13 +284,11 @@ pub async fn voice_task(
     vocoder: Codec,
     config: VoiceConfig,
     diagnostics: PttDiagnostics,
-    policy: PttPolicy,
     cancel: CancellationToken,
 ) -> Result<(), VocoderFailed> {
     let mut m = ptt::PttMachine::new(
         config,
         diagnostics,
-        policy,
         vocoder,
         audio_tx,
         dmrd_out,

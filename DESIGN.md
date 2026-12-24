@@ -170,6 +170,35 @@ Frame sizes:
 
 ---
 
+### Audio Chain
+
+Each direction runs PCM through one `dsp::chain::Chain`, built once
+from config at startup (`bridge/src/audio.rs`) and owned by the USRP
+task for that direction: `rx_task` (FM->DMR, before voice_task's
+encoder) and `tx_task` (DMR->FM, after the decoder).  Stages, in
+order, each left out when disabled:
+
+1. Static trim, `[gain].*_db`.
+2. FM->DMR only: voice-band HP4 @ 250 Hz + LP2 @ 3 kHz
+   (`[encode_filter]`).
+3. AGC, `[agc.*]`.
+4. Limiter, `[limiter.*]`.
+
+Trim first sets the level every later stage sees and cannot push past
+the limiter; the HP ahead of the AGC keeps it from tracking CTCSS /
+DC the encoder never hears; the limiter last bounds the output.
+Stages work on normalized f32 with one rounded, saturating i16
+quantization at the chain exit (any clamping logged per call as
+`call_clip`).  An all-off chain is bit-exact.  Stage state resets at
+call boundaries: unkey (both directions) and, FM->DMR, keyed voice
+after an `fm_idle_timeout` gap (lost unkey).
+
+Static gain is applied in software for every vocoder backend; the
+codec's own gain (DV3000 GAIN) is pinned at 0 dB at startup, so
+`[gain]` behaves identically on chip and software backends.
+
+---
+
 ### Homebrew-Variant DMR Protocol (BM)
 
 See `bridge/src/homebrew_client.rs`. Implements the client side of the Homebrew-variant

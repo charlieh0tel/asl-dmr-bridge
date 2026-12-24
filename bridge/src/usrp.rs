@@ -48,12 +48,20 @@ use pcm_utils::wav::WavRecorder;
 /// would let a network neighbor inject audio onto the DMR side.
 ///
 /// `chain` (the FM->DMR audio chain) processes keyed voice samples in
-/// place per frame, so the encoder sees the processed PCM, and resets
-/// on unkey so each new talker starts neutral.  Per-call stage
-/// summaries are emitted as `call_agc dir=fm_to_dmr ...` etc.
+/// place per frame, so the encoder sees the processed PCM.  It resets
+/// at each call boundary so each new talker starts neutral: on unkey,
+/// and on voice after a gap of more than `fm_idle_timeout` (the call
+/// voice_task already ended for inactivity, e.g. a lost unkey).
+/// Running here rather than in voice_task keeps both directions'
+/// chains in one place; per-call stage summaries are emitted as
+/// `call_agc dir=fm_to_dmr ...` etc.
 ///
 /// `stats`, when `Some`, receives a `Drop` per frame lost to a full
 /// voice_task channel so the per-call `drops=` count includes them.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "rx_task is the bridge's USRP-in hub: socket + voice and stats channel ends + remote addr + byte_swap + audio chain + idle timeout + cancel; refactor when there's a clear grouping, not preemptively."
+)]
 pub(crate) async fn rx_task(
     socket: Arc<UdpSocket>,
     tx: mpsc::Sender<AudioFrame>,
@@ -61,10 +69,14 @@ pub(crate) async fn rx_task(
     remote: SocketAddr,
     byte_swap: bool,
     mut chain: Chain,
+    fm_idle_timeout: Duration,
     cancel: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
     let mut buf = [0u8; PACKET_SIZE + RECV_SLACK];
     let mut had_voice_in_call = false;
+    // Arrival time of the last keyed voice frame; drives the
+    // idle-gap chain reset.
+    let mut last_voice: Option<Instant> = None;
     loop {
         tokio::select! {
             biased;
@@ -94,6 +106,11 @@ pub(crate) async fn rx_task(
                         if !frame.keyup {
                             finalize_fm_in_call(&mut chain, &mut had_voice_in_call);
                         } else if let Some(buf) = samples.as_mut() {
+                            let now = Instant::now();
+                            if last_voice.is_some_and(|t| now.duration_since(t) > fm_idle_timeout) {
+                                finalize_fm_in_call(&mut chain, &mut had_voice_in_call);
+                            }
+                            last_voice = Some(now);
                             chain.process(buf);
                             had_voice_in_call = true;
                         }
@@ -479,6 +496,9 @@ mod tests {
 
     use super::*;
 
+    /// `rx_task` idle-gap reset threshold for tests.
+    const TEST_FM_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
+
     fn make_voice_frame() -> Frame {
         let mut audio = [0i16; VOICE_SAMPLES];
         for (i, sample) in audio.iter_mut().enumerate() {
@@ -515,6 +535,7 @@ mod tests {
             sender_addr,
             false,
             Chain::new(Vec::new()),
+            TEST_FM_IDLE_TIMEOUT,
             cancel.clone(),
         ));
 
@@ -573,6 +594,7 @@ mod tests {
             sender.local_addr().unwrap(),
             false,
             Chain::new(Vec::new()),
+            TEST_FM_IDLE_TIMEOUT,
             cancel.clone(),
         ));
 
@@ -600,6 +622,54 @@ mod tests {
             }
         };
         assert!(unkey.samples.is_none());
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    /// Chain stage that counts `reset` calls.
+    struct ResetCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl dsp::chain::PcmStage for ResetCounter {
+        fn process(&mut self, _frame: &mut [f32]) {}
+        fn reset(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn rx_task_resets_chain_after_idle_gap() {
+        // Keyed voice resuming after more than fm_idle_timeout is a new
+        // call (its unkey was lost): the chain must start neutral.
+        const IDLE: Duration = Duration::from_millis(20);
+        const GAP: Duration = Duration::from_millis(100);
+        const RECV_TIMEOUT: Duration = Duration::from_secs(5);
+
+        let resets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let listen_addr = socket.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::channel::<AudioFrame>(4);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let task = tokio::spawn(rx_task(
+            socket,
+            tx,
+            None,
+            sender.local_addr().unwrap(),
+            false,
+            Chain::new(vec![Box::new(ResetCounter(resets.clone()))]),
+            IDLE,
+            cancel.clone(),
+        ));
+        let voice = make_voice_frame().serialize(false);
+        for _ in 0..2 {
+            sender.send_to(&voice, listen_addr).await.unwrap();
+            tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+                .await
+                .expect("voice never arrived")
+                .unwrap();
+            tokio::time::sleep(GAP).await;
+        }
+        assert_eq!(resets.load(std::sync::atomic::Ordering::SeqCst), 1);
         cancel.cancel();
         task.await.unwrap().unwrap();
     }
@@ -775,7 +845,6 @@ mod tests {
             ambe::Codec::split(Box::new(NullEncoder), Box::new(StuckFlushDecoder)),
             voice_config,
             dmr_wire::voice::PttDiagnostics::default(),
-            dmr_wire::voice::PttPolicy::default(),
             cancel.clone(),
         ));
         let tx = tokio::spawn(tx_task(
