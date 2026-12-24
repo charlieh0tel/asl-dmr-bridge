@@ -249,15 +249,7 @@ impl NeuralEncoder {
                     field.vq_size,
                 )));
             }
-            let mut best_idx: u16 = 0;
-            let mut best_val = f32::NEG_INFINITY;
-            for (idx, &v) in logits.iter().enumerate() {
-                if v > best_val {
-                    best_val = v;
-                    best_idx = idx as u16;
-                }
-            }
-            vq[field_idx] = best_idx;
+            vq[field_idx] = masked_argmax(logits, |idx| encoder_may_emit(field_idx, idx));
         }
         if self.requires_prev_indices {
             self.prev_indices = vq;
@@ -348,6 +340,33 @@ impl Encoder for NeuralEncoder {
 }
 
 pub(crate) const SILENCE_PCM: PcmFrame = [0i16; PCM_SAMPLES];
+
+/// Index of the b0 (pitch / special-frame code) field.
+const B0_FIELD: usize = 0;
+
+/// Whether the encoder may emit VQ index `idx` for field `field_idx`.
+/// Special b0 codes are masked -- receivers mute on erasure codes and
+/// play tones on tone codes -- except `B0_SILENCE`, which the model
+/// legitimately emits for silent input (124 appears in every
+/// parity fixture's expected output; no other special code does).
+fn encoder_may_emit(field_idx: usize, idx: u16) -> bool {
+    field_idx != B0_FIELD || idx < B0_SPECIAL_MIN || idx == B0_SILENCE
+}
+
+/// Index of the largest of `logits` among the indices `allowed`
+/// (first wins on ties); 0 if none is allowed.
+fn masked_argmax(logits: &[f32], allowed: impl Fn(u16) -> bool) -> u16 {
+    let mut best_idx: u16 = 0;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, &v) in logits.iter().enumerate() {
+        let idx = idx as u16;
+        if v > best_val && allowed(idx) {
+            best_val = v;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
 
 /// Convert one channel-coded AMBE frame to the 9 VQ field indices the
 /// decoder model expects.  Inverts `encode_real_frame`'s scatter step.
@@ -1077,6 +1096,41 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|&b| b));
+    }
+
+    /// Speech b0 code given the second-highest logit.
+    const B0_RUNNER_UP: u16 = 7;
+
+    /// b0 logits peaking at `peak`, runner-up at `B0_RUNNER_UP`.
+    fn b0_logits(peak: u16) -> Vec<f32> {
+        let mut logits = vec![0.0f32; usize::from(FIELDS_DMR_3600X2450[B0_FIELD].vq_size)];
+        logits[usize::from(B0_RUNNER_UP)] = 1.0;
+        logits[usize::from(peak)] = 2.0;
+        logits
+    }
+
+    #[test]
+    fn encoder_never_emits_erasure_or_tone_b0() {
+        let may_emit = |idx| encoder_may_emit(B0_FIELD, idx);
+        for peak in B0_SPECIAL_MIN..FIELDS_DMR_3600X2450[B0_FIELD].vq_size {
+            let expected = if peak == B0_SILENCE {
+                B0_SILENCE
+            } else {
+                B0_RUNNER_UP
+            };
+            assert_eq!(
+                masked_argmax(&b0_logits(peak), may_emit),
+                expected,
+                "peak {peak}"
+            );
+        }
+        assert_eq!(masked_argmax(&b0_logits(42), may_emit), 42);
+    }
+
+    #[test]
+    fn encoder_mask_only_applies_to_b0() {
+        let field = B0_FIELD + 1;
+        assert!((0..FIELDS_DMR_3600X2450[field].vq_size).all(|idx| encoder_may_emit(field, idx)));
     }
 
     #[test]
