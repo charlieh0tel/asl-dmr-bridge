@@ -75,6 +75,10 @@ use super::outbound::DmrdOutSender;
 /// instead of per-frame compensation).
 const GAP_BOUNDARY_PACKETS: u8 = 3;
 
+/// Wrapping seq deltas (to the expected next seq) at or past this,
+/// half the u8 seq space, are behind: late or duplicate packets.
+const SEQ_BEHIND: u8 = 128;
+
 /// A single encode or decode call that takes longer than this
 /// will be logged at WARN level.  Even moderate overruns accumulate
 /// into audible gaps: usrp tx_task paces from its last deadline, so
@@ -106,7 +110,8 @@ pub(crate) struct RxCall {
     /// Last DMRD `seq` on a voice frame for this stream.  `None` until
     /// the first voice frame; thereafter, `Some(s)` so the next frame
     /// detects gaps via `pkt.seq.wrapping_sub(s + 1)`.  Wrapping deltas
-    /// >= 128 treated as reorder/dup and ignored.
+    /// at or past `SEQ_BEHIND` are late or duplicate packets, dropped
+    /// without moving `last_seq`.
     last_seq: Option<u8>,
 }
 
@@ -975,20 +980,28 @@ impl PttMachine {
                         debug!(stream_id = pkt.stream_id, "RX implicit start");
                         self.start_rx_call(pkt, Some(pkt.seq));
                     }
-                    RxRoute::Active => {}
-                }
-                if let PttState::Rx(rx) = &mut self.state {
-                    if let Some(last) = rx.last_seq {
-                        // Wrapping delta to expected (last+1).  0 = in
-                        // order; 1..128 = gap; >=128 = reorder/dup, no
-                        // count.  See RxCall.last_seq doc.
-                        let delta = pkt.seq.wrapping_sub(last.wrapping_add(1));
-                        if (1..128).contains(&delta) {
+                    RxRoute::Active => {
+                        let PttState::Rx(rx) = &mut self.state else {
+                            unreachable!("Active is only returned in Rx");
+                        };
+                        if let Some(last) = rx.last_seq {
+                            // Wrapping delta to expected (last+1): 0 =
+                            // in order; below SEQ_BEHIND = gap.
+                            let delta = pkt.seq.wrapping_sub(last.wrapping_add(1));
+                            if delta >= SEQ_BEHIND {
+                                debug!(
+                                    stream_id = pkt.stream_id,
+                                    seq = pkt.seq,
+                                    last_seq = last,
+                                    "RX dropping late or duplicate voice"
+                                );
+                                return;
+                            }
                             seq_gap = delta;
                         }
+                        rx.last_seq = Some(pkt.seq);
+                        rx.last_voice = Instant::now();
                     }
-                    rx.last_seq = Some(pkt.seq);
-                    rx.last_voice = Instant::now();
                 }
                 if seq_gap > 0 {
                     self.stats.frames_dropped(
