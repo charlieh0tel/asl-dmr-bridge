@@ -48,6 +48,10 @@ pub enum VocoderError {
     Parse(#[from] dv3000_wire::ParseError),
     #[error("device init failed: {0}")]
     Init(String),
+    /// No matching reply arrived from the device within the
+    /// transport's deadline.
+    #[error("no reply from device within {0:?}")]
+    Timeout(std::time::Duration),
     /// The caller's shutdown token fired; the operation was skipped
     /// or its result discarded.
     #[error("cancelled")]

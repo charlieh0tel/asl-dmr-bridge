@@ -32,8 +32,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Post-cancel budget for voice_task's codec work in on_shutdown
 /// (final partial burst, decoder / encoder flush); past it codec calls
 /// return `Cancelled` (`VoiceConfig::shutdown_drain`).  Covers one
-/// backend I/O timeout (ThumbDV serial / AMBEserver UDP, 2 s) plus
-/// slack.
+/// backend control-request timeout (ThumbDV serial / AMBEserver UDP,
+/// 2 s; per-frame voice requests time out far sooner) plus slack.
 const CODEC_SHUTDOWN_BUDGET: Duration = Duration::from_secs(3);
 
 /// How much longer the outbound consumers keep draining than the

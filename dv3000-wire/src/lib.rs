@@ -393,9 +393,61 @@ pub fn is_ratep_ack(packet: &Packet) -> bool {
         if *field_id == CONTROL_RATEP && data.first() == Some(&0))
 }
 
+/// True if `request` (a built DV3000 packet) is a control packet.
+/// Control requests (RESET, RATEP, GAIN, ...) are init-time and may
+/// take far longer than per-frame voice requests, so transports give
+/// them a longer reply timeout.
+pub fn is_control(request: &[u8]) -> bool {
+    request.get(HEADER_SIZE - 1) == Some(&TYPE_CONTROL)
+}
+
+/// True if `reply` is the kind of packet the chip sends in answer to
+/// `request`: AUDIO -> AMBE, AMBE -> AUDIO, RESET -> READY, any other
+/// control -> control with the same field id.  The protocol has no
+/// sequence numbers, so transports use this to discard stray packets
+/// (e.g. a late reply to a timed-out request of another type).
+pub fn is_reply_to(request: &[u8], reply: &Packet) -> bool {
+    match (request.get(HEADER_SIZE - 1), reply) {
+        (Some(&TYPE_AUDIO), Packet::Ambe(_) | Packet::AmbeBits { .. }) => true,
+        (Some(&TYPE_AMBE), Packet::Audio(_)) => true,
+        (Some(&TYPE_CONTROL), Packet::Control { field_id, .. }) => match request.get(HEADER_SIZE) {
+            Some(&CONTROL_RESET) => *field_id == CONTROL_READY,
+            Some(request_field) => field_id == request_field,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_matching() {
+        let pcm = [0i16; PCM_SAMPLES];
+        let audio_req = build_audio(&pcm);
+        let ambe_req = build_ambe(&[0u8; AMBE_FRAME_SIZE]);
+        let (ambe_reply, _) = parse(&ambe_req).unwrap();
+        let (audio_reply, _) = parse(&audio_req).unwrap();
+        let (ready, _) = parse(&build_ready()).unwrap();
+        let (gain_ack, _) = parse(&build_control_ack(CONTROL_GAIN, 0)).unwrap();
+
+        assert!(is_reply_to(&audio_req, &ambe_reply));
+        assert!(!is_reply_to(&audio_req, &audio_reply));
+        assert!(is_reply_to(&ambe_req, &audio_reply));
+        assert!(!is_reply_to(&ambe_req, &ambe_reply));
+        assert!(is_reply_to(&build_reset(), &ready));
+        assert!(!is_reply_to(&build_reset(), &gain_ack));
+        assert!(is_reply_to(&build_gain(0, 0), &gain_ack));
+        assert!(!is_reply_to(&build_ratep_dmr(), &gain_ack));
+        assert!(!is_reply_to(&build_gain(0, 0), &audio_reply));
+        assert!(!is_reply_to(&[], &audio_reply));
+
+        assert!(is_control(&build_reset()));
+        assert!(!is_control(&audio_req));
+        assert!(!is_control(&[]));
+    }
 
     #[test]
     fn round_trip_audio() {

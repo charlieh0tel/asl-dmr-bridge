@@ -149,6 +149,11 @@ DV3000 packet format (shared by ThumbDV and AMBEserver):
 - Start byte 0x61, 2-byte big-endian payload length, 1-byte type.
 - Types: 0x00 control, 0x01 AMBE, 0x02 audio.
 - AMBE+2 for DMR uses a specific RATEP (3600x2450) control configuration.
+- No sequence numbers: ThumbDV / AMBEserver transports discard unread
+  input before each request (so a late reply to a timed-out request
+  can't pair with the next one), skip replies of the wrong kind
+  (`dv3000_wire::is_reply_to`), and on serial resync past garbage by
+  scanning for the start byte.
 
 `Codec::reset()` is called at every PTT-up boundary so a new stream
 doesn't inherit the previous stream's per-stream state.
@@ -500,9 +505,10 @@ DV3000 chip serves both directions.  The `Codec` is owned by a
 dedicated OS thread (`dmr-wire/src/voice/codec_thread.rs`);
 `voice_task` posts each encode / decode / flush / reset as a job on a
 FIFO and awaits a oneshot reply, so calls stay strictly ordered with
-no lock and never block a tokio worker.  A stuck chip (or a serial
-read that hits `SERIAL_TIMEOUT=2s`) still stalls `voice_task` --
-BOTH ingress (DMR->FM) and egress (FM->DMR) -- for the duration, but
+no lock and never block a tokio worker.  A stuck chip still stalls
+`voice_task` -- BOTH ingress (DMR->FM) and egress (FM->DMR) -- until
+the per-frame reply deadline (`VOICE_TIMEOUT`: 100 ms serial, 200 ms
+AMBEserver UDP; control requests get 2 s) fails the call, but
 USRP pacing, USRP receive and the Homebrew keepalive keep running
 in their own tasks.  A panicking codec call kills the thread; the
 next call sees it gone and cancels the bridge (`fatal_vocoder`);
