@@ -18,8 +18,9 @@ ExecStart=/usr/bin/asl-dmr-bridge /etc/asl-dmr-bridge/config.toml
 Restart=on-failure
 # 10 s between restarts keeps a crash loop from hammering the BM master.
 RestartSec=10
-# 2 = clap usage error: retrying can't help.
-RestartPreventExitStatus=2
+# Retrying can't help: 2 = clap usage error, 78 = EX_CONFIG
+# (config-file load/validation error).
+RestartPreventExitStatus=2 78
 
 # ThumbDV access (FTDI serial in /dev/ttyUSB*) needs "dialout" on
 # Debian/Ubuntu; drop SupplementaryGroups for non-thumbdv backends.

@@ -42,7 +42,8 @@ install; an admin's `systemctl disable` survives upgrades.
 Both units retry failed starts forever (bridge every 10 s, ambeserver
 every 5 s), so an unattended node recovers from missing hardware or
 network on its own.  They stop at once on errors a restart can't fix:
-a usage error (exit 2, e.g. `SERIAL` unset).  After fixing the cause,
+a usage error (exit 2, e.g. `SERIAL` unset) or, for the bridge, a
+config-file error (exit 78, `EX_CONFIG`).  After fixing the cause,
 `systemctl restart` the unit.
 
 Three ONNX encoder models ship under `/usr/share/asl-dmr-bridge/models/`:
