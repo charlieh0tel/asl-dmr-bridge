@@ -1,8 +1,23 @@
 # Look-Ahead Limiter for the FM->DMR AGC
 
-Status: implemented in `dsp/src/agc.rs` (shipped v2.7.0).
-Background context lives in `docs/FUTURE_AGC.md`; this doc is the
-design rationale and in-field result.
+Status: implemented in `dsp/src/agc.rs` (shipped v2.7.0); since
+superseded by the standalone `dsp/src/limiter.rs` chain stage (see
+below).  Background context lives in `docs/FUTURE_AGC.md`; this doc
+is the design rationale and in-field result.
+
+**Update: one limiter.**  The look-ahead limiter no longer lives
+inside the AGC.  It is the `dsp::limiter::Limiter` stage, last in each
+direction's audio chain (DESIGN.md, Audio Chain), replacing both the
+AGC's built-in limiter (fixed 0.95 ceiling) and the old per-frame
+brick-wall `[limiter.*]`.  Same 2 ms look-ahead, but gain reduction
+ramps in over the window (with a per-sample guard holding the
+ceiling exactly) instead of snapping, and ceiling (default -1 dBFS)
+and release (default 50 ms) are configurable under `[limiter.*]`.
+An enabled AGC always brings the limiter with it.  Telemetry moved
+from `call_agc` to `call_limiter dir=... limited=N/T (P%) gr_min=...
+peak_out=...`; the old `clipped` count is now `call_clip`, logged by
+the chain's exit quantizer only when it clamps.  The sections below
+describe the original in-AGC design.
 
 **Field result on FM->DMR: AGC is contraindicated.** The limiter
 holds the ceiling cleanly (`clipped = 0` everywhere, `peak_out` at

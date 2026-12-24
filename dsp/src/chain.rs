@@ -7,8 +7,15 @@
 //! (round to nearest, saturate), so intermediate stages never lose
 //! precision to repeated i16 truncation or clip between stages.
 
+use std::time::Duration;
+
 use crate::agc::AgcSummary;
 use crate::db::dB;
+use crate::limiter::LimiterSummary;
+
+/// Sample rate of every PCM stream the chain carries (USRP and
+/// vocoder PCM are both 8 kHz).
+const SAMPLE_RATE_HZ: f32 = 8000.0;
 
 /// 2^15 -- divide i16 by this to map i16::MIN onto -1.0 exactly.
 pub(crate) const FULL_SCALE: f32 = 32768.0;
@@ -37,6 +44,7 @@ pub trait PcmStage: Send {
 #[derive(Debug, Clone, Copy)]
 pub enum StageSummary {
     Agc(AgcSummary),
+    Limiter(LimiterSummary),
 }
 
 /// Per-call summary of a whole chain.
@@ -138,6 +146,18 @@ fn quantize(y: f32) -> (i16, bool) {
     let lo = f32::from(i16::MIN);
     let hi = f32::from(i16::MAX);
     (v.clamp(lo, hi) as i16, !(lo..=hi).contains(&v))
+}
+
+/// One-pole smoothing coefficient for time constant `tau` at
+/// `SAMPLE_RATE_HZ`: `alpha = 1 - exp(-T_sample / tau)`.  Smaller tau
+/// -> larger alpha -> faster response; `tau = 0` gives 1
+/// (instantaneous).
+pub(crate) fn alpha_for(tau: Duration) -> f32 {
+    let tau_secs = tau.as_secs_f32();
+    if tau_secs <= 0.0 {
+        return 1.0;
+    }
+    1.0 - (-1.0 / (SAMPLE_RATE_HZ * tau_secs)).exp()
 }
 
 /// Static gain stage.

@@ -127,8 +127,9 @@ pub(crate) struct Config {
     /// chain stage, in software for every vocoder backend.
     #[serde(default)]
     pub(crate) gain: GainConfig,
-    /// Per-direction brick-wall peak limiter applied after AGC.
-    /// Both directions off by default.
+    /// Per-direction look-ahead peak limiter, the last audio-chain
+    /// stage.  Off by default, but always on in a direction whose AGC
+    /// is enabled.
     #[serde(default)]
     pub(crate) limiter: LimiterSection,
 }
@@ -199,15 +200,18 @@ impl Default for AgcSection {
     }
 }
 
-/// Per-direction brick-wall peak limiter.  `enabled = false` (default)
-/// skips processing entirely.
+/// Per-direction look-ahead peak limiter (2 ms look-ahead, smoothed
+/// gain reduction).  `enabled = false` (default) leaves it out unless
+/// the same direction's AGC is enabled.
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct LimiterConfig {
     pub(crate) enabled: bool,
-    /// Hard ceiling in dBFS (negative).  Frames whose peak exceeds this
-    /// are scaled down so the peak equals the ceiling exactly.
+    /// Output ceiling in dBFS; values above 0 act as 0.
     pub(crate) ceiling_dbfs: f32,
+    /// Time constant for gain reduction recovering toward unity.
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
+    pub(crate) release: Duration,
 }
 
 impl Default for LimiterConfig {
@@ -215,6 +219,7 @@ impl Default for LimiterConfig {
         Self {
             enabled: false,
             ceiling_dbfs: -1.0,
+            release: Duration::from_millis(50),
         }
     }
 }
