@@ -486,9 +486,15 @@ a stuck PTT can't re-key the network.  Given the FM idle timeout,
 keyed audio is recent whenever `tx_timeout` fires, so only a truly
 stuck key locks out.  Keyed audio arriving after an `fm_idle_timeout`
 gap also clears the lockout (the key was released but its unkey
-lost), so a lost unkey never swallows the next over.  The lockout is
-a flag orthogonal to the state; inbound DMR RX proceeds normally
-during it.  on_audio also enforces `tx_timeout`, since a steady audio
+lost), so a lost unkey never swallows the next over.  The lockout
+lasts at most `tx_lockout_max` (default 600s; "0s" = unbounded):
+past it, keyed audio starts a new call (logged), so a stuck key
+re-keys the network for at most `tx_timeout` per `tx_timeout +
+tx_lockout_max` and a peer that never unkeys isn't muted forever.  A
+Homebrew session reset does not clear the lockout: a stuck key is an
+FM-side fault, and clearing it would let the key re-key the network
+after every reconnect.  The lockout is a flag orthogonal to the
+state; inbound DMR RX proceeds normally during it.  on_audio also enforces `tx_timeout`, since a steady audio
 backlog can starve the select loop's timeout arm.
 
 **Shutdown** (`on_shutdown`): on cancel, cleanly emit unkey (if Rx)

@@ -549,6 +549,7 @@ async fn async_main() -> anyhow::Result<()> {
         stream_timeout: config.dmr.stream_timeout,
         tx_timeout: config.dmr.tx_timeout,
         fm_idle_timeout: config.dmr.fm_idle_timeout,
+        tx_lockout_max: config.dmr.tx_lockout_max,
         shutdown_drain: CODEC_SHUTDOWN_BUDGET,
         repeater_id: config.peer.dmr_id,
         src_id: config.peer.src_id,

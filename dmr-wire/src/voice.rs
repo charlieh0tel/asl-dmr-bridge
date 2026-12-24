@@ -220,6 +220,10 @@ pub struct VoiceConfig {
     /// covering a lost USRP unkey.  Also clears a TX lockout once FM
     /// audio has been absent this long (the stuck key was released).
     pub fm_idle_timeout: Duration,
+    /// Longest a TX lockout lasts while FM stays keyed; past it, keyed
+    /// audio starts a new call (which `tx_timeout` bounds again).
+    /// Zero means no maximum.
+    pub tx_lockout_max: Duration,
     /// How long codec work may continue after cancel, so `on_shutdown`
     /// can encode / decode the final partial burst and flush codec
     /// lookahead.  Past it, codec calls return `Cancelled` and the

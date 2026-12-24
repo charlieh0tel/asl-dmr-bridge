@@ -112,6 +112,25 @@ pub(crate) struct RxCall {
     last_seq: Option<u8>,
 }
 
+/// TX lockout after a stuck key hit `tx_timeout`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TxLockout {
+    /// When the lockout began; bounds it by `tx_lockout_max`.
+    pub(crate) since: Instant,
+    /// When keyed FM audio last arrived; an `fm_idle_timeout` gap
+    /// after it clears the lockout.
+    pub(crate) last_audio: Instant,
+}
+
+impl TxLockout {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            last_audio: now,
+        }
+    }
+}
+
 pub(crate) struct TxCall {
     pub(crate) stream_id: u32,
     dmrd_seq: u8,
@@ -257,15 +276,18 @@ pub(crate) struct PttMachine {
     callsign_lookup: Option<CallsignLookup>,
     cancel: CancellationToken,
     pub(crate) state: PttState,
-    /// `Some(last keyed FM audio seen)` while TX is locked out.  Set
-    /// when a TX call hits `tx_timeout`; cleared by the next FM unkey,
-    /// or by keyed audio arriving after `fm_idle_timeout` without any
-    /// (the key was released but its unkey lost).  While set, keyed FM
-    /// audio is dropped so a stuck PTT can't re-key the network in
+    /// `Some` while TX is locked out.  Set when a TX call hits
+    /// `tx_timeout`; cleared by the next FM unkey, by keyed audio
+    /// arriving after `fm_idle_timeout` without any (the key was
+    /// released but its unkey lost), or by keyed audio once the
+    /// lockout has lasted `tx_lockout_max`.  While set, keyed FM audio
+    /// is dropped so a stuck PTT can't re-key the network in
     /// `tx_timeout`-long chunks.  Kept orthogonal to `state` (not a
     /// `PttState` variant) so inbound DMR RX still proceeds as from
     /// Idle during lockout without an RX call silently clearing it.
-    pub(crate) tx_lockout: Option<Instant>,
+    /// A Homebrew session reset leaves it alone: a stuck key is an FM
+    /// side fault, unrelated to the DMR network.
+    pub(crate) tx_lockout: Option<TxLockout>,
     /// Last RX stream that ended normally, while its holdoff lasts.
     /// Orthogonal to `state` so it survives RxHang -> Idle.
     ended_rx: Option<EndedRxStream>,
@@ -1115,13 +1137,18 @@ impl PttMachine {
         };
 
         let now = Instant::now();
-        if let Some(last) = self.tx_lockout {
-            if now.duration_since(last) < self.config.fm_idle_timeout {
-                self.tx_lockout = Some(now);
+        if let Some(lockout) = &mut self.tx_lockout {
+            let max = self.config.tx_lockout_max;
+            if now.duration_since(lockout.last_audio) >= self.config.fm_idle_timeout {
+                self.tx_lockout = None;
+                info!("TX lockout cleared: FM audio was idle");
+            } else if !max.is_zero() && now.duration_since(lockout.since) >= max {
+                self.tx_lockout = None;
+                warn!("TX lockout expired after {max:?} with FM still keyed; allowing a new call");
+            } else {
+                lockout.last_audio = now;
                 return;
             }
-            self.tx_lockout = None;
-            info!("TX lockout cleared: FM audio was idle");
         }
 
         if matches!(self.state, PttState::Rx(_) | PttState::RxHang(_)) {
@@ -1239,9 +1266,9 @@ impl PttMachine {
                     // timeout would have ended the call): a stuck key.
                     warn!(
                         stream_id = tx.stream_id,
-                        "TX timeout; locking out TX until unkey or FM idle"
+                        "TX timeout; locking out TX until unkey, FM idle or tx_lockout_max"
                     );
-                    self.tx_lockout = Some(now);
+                    self.tx_lockout = Some(TxLockout::new(now));
                     self.state =
                         PttState::TxTail(self.end_tx_call(tx, TerminationReason::TxTimeout).await);
                 } else if now >= tx.last_audio + self.config.fm_idle_timeout {
