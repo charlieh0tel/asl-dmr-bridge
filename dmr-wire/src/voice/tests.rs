@@ -669,11 +669,21 @@ async fn tx_lc_rotation_alternates_across_superframes() {
     assert_ne!(frag0[0], frag0[1], "LC rotation did not advance");
 }
 
+/// Release a paced TX tail at once, as the select loop would over
+/// successive `BURST_INTERVAL`s.
+async fn release_tail(m: &mut PttMachine) {
+    while let PttState::TxTail(ref mut tail) = m.state {
+        tail.next_send = Instant::now();
+        m.on_timeout().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_unkey_sends_terminator() {
     let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_audio(&voice_audio()).await;
     m.on_audio(&unkey_audio()).await;
+    release_tail(&mut m).await;
     assert!(matches!(m.state, PttState::Idle));
     let mut last = None;
     while let Some(pkt) = next_packet(&mut dmrd_out_rx) {
@@ -827,6 +837,7 @@ async fn tx_unkey_flushes_encoder_tail_before_terminator() {
         m.on_audio(&voice_audio()).await;
     }
     m.on_audio(&unkey_audio()).await;
+    release_tail(&mut m).await;
     let out: Vec<_> = std::iter::from_fn(|| dmrd_out_rx.try_recv()).collect();
     assert_tx_stream_order(&out);
     assert_eq!(out.len(), 4, "header + burst + tail burst + term");
@@ -861,6 +872,7 @@ fn assert_flush_precedes_terminator(mut rx: DmrdOutReceiver) {
 async fn tx_unkey_terminator_follows_flushed_voice() {
     let (mut m, rx) = tx_with_partial_burst().await;
     m.on_audio(&unkey_audio()).await;
+    release_tail(&mut m).await;
     assert_flush_precedes_terminator(rx);
 }
 
@@ -871,6 +883,7 @@ async fn tx_timeout_terminator_follows_flushed_voice() {
         tx.started = Instant::now() - test_voice_config().tx_timeout - Duration::from_secs(1);
     }
     m.on_timeout().await;
+    release_tail(&mut m).await;
     assert_flush_precedes_terminator(rx);
 }
 
@@ -879,6 +892,104 @@ async fn tx_shutdown_terminator_follows_flushed_voice() {
     let (mut m, rx) = tx_with_partial_burst().await;
     m.on_shutdown().await;
     assert_flush_precedes_terminator(rx);
+}
+
+/// Key up, send one full burst plus one leftover frame through
+/// `TailEncoder`, then unkey: the tail holds the partial burst, one
+/// encoder-tail burst and the terminator.
+async fn tx_in_tail() -> (PttMachine, DmrdOutReceiver) {
+    let (mut m, _audio_rx, dmrd_out_rx, _metadata_rx) =
+        make_machine_with_codec(with_encoder(TailEncoder), None);
+    for _ in 0..=FRAMES_PER_BURST {
+        m.on_audio(&voice_audio()).await;
+    }
+    m.on_audio(&unkey_audio()).await;
+    assert!(matches!(m.state, PttState::TxTail(_)));
+    (m, dmrd_out_rx)
+}
+
+/// Packets of the tail above: partial burst, encoder tail, terminator.
+const TAIL_PACKETS: usize = 3;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_tail_paced_one_packet_per_burst_interval() {
+    let (mut m, mut rx) = tx_in_tail().await;
+    // Header + the one full burst; the tail waits for its slots.
+    assert_eq!(std::iter::from_fn(|| rx.try_recv()).count(), 2);
+    m.on_timeout().await;
+    assert!(rx.try_recv().is_none(), "released before its slot");
+    let mut released = Vec::new();
+    while matches!(m.state, PttState::TxTail(_)) {
+        let due = m.deadline();
+        tokio::time::sleep_until(due).await;
+        m.on_timeout().await;
+        let out: Vec<_> = std::iter::from_fn(|| rx.try_recv()).collect();
+        assert_eq!(out.len(), 1, "one packet per slot");
+        released.extend(out);
+        if matches!(m.state, PttState::TxTail(_)) {
+            assert_eq!(m.deadline(), due + BURST_INTERVAL);
+        }
+    }
+    assert_eq!(released.len(), TAIL_PACKETS);
+    assert!(matches!(
+        released[..],
+        [Outbound::Voice(_), Outbound::Voice(_), Outbound::Control(_)]
+    ));
+    assert!(matches!(m.state, PttState::Idle));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_keyup_during_tail_releases_tail_then_starts_new_call() {
+    let (mut m, mut rx) = tx_in_tail().await;
+    m.on_audio(&voice_audio()).await;
+    let PttState::Tx(ref tx) = m.state else {
+        panic!("expected a new Tx call");
+    };
+    let new_stream = tx.stream_id;
+    let out: Vec<_> = std::iter::from_fn(|| rx.try_recv()).collect();
+    let [old @ .., hdr] = &out[..] else {
+        panic!("no packets");
+    };
+    assert_tx_stream_order(old);
+    assert_eq!(old.len(), 2 + TAIL_PACKETS);
+    let hdr = Dmrd::parse(hdr.packet()).unwrap();
+    assert_eq!(hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+    assert_eq!(hdr.stream_id, new_stream);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_shutdown_during_tail_releases_unpaced() {
+    let (mut m, mut rx) = tx_in_tail().await;
+    m.on_shutdown().await;
+    assert!(matches!(m.state, PttState::Idle));
+    let out: Vec<_> = std::iter::from_fn(|| rx.try_recv()).collect();
+    assert_tx_stream_order(&out);
+    assert_eq!(out.len(), 2 + TAIL_PACKETS);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rx_blocked_during_tx_tail() {
+    let (mut m, _rx) = tx_in_tail().await;
+    m.on_dmrd(&header_dmrd(0xEF)).await;
+    assert!(matches!(m.state, PttState::TxTail(_)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_reset_drops_tx_tail() {
+    let (mut m, mut rx) = tx_in_tail().await;
+    let _ = std::iter::from_fn(|| rx.try_recv()).count();
+    m.on_control(ControlEvent::NetworkReset).await;
+    assert!(matches!(m.state, PttState::Idle));
+    m.on_timeout().await;
+    assert!(rx.try_recv().is_none(), "stale tail reached new session");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_reset_keeps_rx() {
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
+    m.on_dmrd(&header_dmrd(0x99)).await;
+    m.on_control(ControlEvent::NetworkReset).await;
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x99));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -941,6 +1052,7 @@ async fn tx_timeout_emits_terminator() {
         tx.started = Instant::now() - Duration::from_secs(181);
     }
     m.on_timeout().await;
+    release_tail(&mut m).await;
     let mut saw_term = false;
     while let Some(pkt) = next_packet(&mut dmrd_out_rx) {
         let dmrd = Dmrd::parse(&pkt).unwrap();
@@ -962,6 +1074,7 @@ async fn run_stuck_key_past_timeout(
         tx.started = Instant::now() - Duration::from_secs(181);
     }
     m.on_timeout().await;
+    release_tail(m).await;
     for _ in 0..(3 * FRAMES_PER_BURST) {
         m.on_audio(&voice_audio()).await;
     }
@@ -1033,6 +1146,7 @@ async fn tx_lost_unkey_ends_after_fm_idle_without_lockout() {
     }
     lose_unkey(&mut m);
     m.on_timeout().await;
+    release_tail(&mut m).await;
     assert!(matches!(m.state, PttState::Idle));
     assert!(m.tx_lockout.is_none(), "FM idle must not lock out");
     let out: Vec<_> = std::iter::from_fn(|| dmrd_out_rx.try_recv()).collect();
@@ -1081,6 +1195,7 @@ async fn tx_timeout_enforced_on_audio_backlog() {
         tx.started = Instant::now() - test_voice_config().tx_timeout;
     }
     m.on_audio(&voice_audio()).await;
+    release_tail(&mut m).await;
     assert!(matches!(m.state, PttState::Idle));
     assert!(m.tx_lockout.is_some());
     let pkts: Vec<_> = std::iter::from_fn(|| dmrd_out_rx.try_recv())
@@ -1232,9 +1347,13 @@ impl Rig {
         drain_with_idle_timeout(&mut self.audio_out).await
     }
 
+    /// Like `drain_audio`, but the idle bound also covers a paced TX
+    /// tail's `BURST_INTERVAL` spacing.
     async fn drain_dmrd_out(&mut self) -> Vec<Outbound> {
         let mut out = Vec::new();
-        while let Ok(Some(item)) = tokio::time::timeout(DRAIN_IDLE, self.dmrd_out.recv()).await {
+        while let Ok(Some(item)) =
+            tokio::time::timeout(BURST_INTERVAL + DRAIN_IDLE, self.dmrd_out.recv()).await
+        {
             out.push(item);
         }
         out

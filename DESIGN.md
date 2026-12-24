@@ -355,8 +355,9 @@ Implemented in `dmr-wire/src/{bptc,embedded_lc,rs,fec,sync,frame}.rs`:
 Implemented in `dmr-wire/src/voice/ptt.rs` as `PttMachine`; the
 `voice_task` event-loop dispatcher lives in `dmr-wire/src/voice.rs`.
 
-States: `Idle` / `Rx(RxCall)` / `RxHang(deadline)` / `Tx(TxCall)`.
-Half-duplex: RX and RxHang block TX; TX blocks RX.
+States: `Idle` / `Rx(RxCall)` / `RxHang(deadline)` / `Tx(TxCall)` /
+`TxTail(TxTail)`.  Half-duplex: RX and RxHang block TX; TX and
+TxTail block RX.
 
 **ASL3 -> DMR** (`on_usrp`):
 - USRP `keyup=1` in Idle: create TxCall (new stream_id, precomputed
@@ -364,9 +365,17 @@ Half-duplex: RX and RxHang block TX; TX blocks RX.
 - In Tx: append PCM; every 3 frames, encode to AMBE, assemble burst
   with SYNC (burst A) or EMB-with-LC-fragment (bursts B-E) or null
   EMB (burst F), send DMRD.
-- USRP `keyup=0` in Tx: flush partial burst with silence padding, then
-  any encoder lookahead tail (`Encoder::flush`) as further bursts padded
-  with the AMBE silence frame, send voice terminator DMRD, back to Idle.
+- USRP `keyup=0` in Tx: encode the partial burst with silence padding,
+  then any encoder lookahead tail (`Encoder::flush`) as further bursts
+  padded with the AMBE silence frame, build the voice terminator, and
+  enter TxTail.  Every TX end (unkey, FM idle, TX timeout) does this.
+- In TxTail: `on_timeout` releases one packet per `BURST_INTERVAL`
+  (60 ms), starting one interval after the last burst sent, so the
+  tail reaches BM at on-air rate; the terminator goes last, then Idle.
+  Keyed FM audio during TxTail releases the rest unpaced and starts
+  the next call (no audio dropped).  On shutdown the tail is released
+  unpaced so the bounded drains finish.  A Homebrew session reset
+  drops the tail (its header went to the old session).
 - Ignored in Rx / RxHang.
 
 **DMR -> ASL3** (`on_dmrd`):
@@ -399,8 +408,8 @@ but loss upstream of the bridge still happens.  voice_task polls
 timeouts after its inputs, so a backlog of queued audio after a codec
 stall is handled before the call is judged idle.
 
-**TX timeout**: `tx_timeout` (default 180s) forces Tx -> Idle with
-terminator if a call runs too long, and sets a TX lockout: further
+**TX timeout**: `tx_timeout` (default 180s) forces Tx -> TxTail ->
+Idle with terminator if a call runs too long, and sets a TX lockout: further
 keyed FM audio is dropped (no new call) until the FM side unkeys, so
 a stuck PTT can't re-key the network.  Given the FM idle timeout,
 keyed audio is recent whenever `tx_timeout` fires, so only a truly
