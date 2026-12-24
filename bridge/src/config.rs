@@ -14,6 +14,8 @@ use dmr_types::Talkgroup;
 
 use crate::types::Callsign;
 use crate::types::Frequency;
+use crate::types::Latitude;
+use crate::types::Longitude;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConfigError {
@@ -338,12 +340,13 @@ pub(crate) struct PeerConfig {
     pub(crate) tx_power: String,
     #[serde(default = "default_color_code")]
     pub(crate) color_code: ColorCode,
-    /// Optional decimal degrees.  serde rejects malformed input at
-    /// load time; missing means "unset" and wires as 0.0.
+    /// Optional decimal degrees.  serde rejects malformed, non-finite
+    /// or out-of-range input at load time; missing means "unset" and
+    /// wires as 0.0.
     #[serde(default)]
-    pub(crate) latitude: Option<f64>,
+    pub(crate) latitude: Option<Latitude>,
     #[serde(default)]
-    pub(crate) longitude: Option<f64>,
+    pub(crate) longitude: Option<Longitude>,
     /// Antenna height in meters.  serde rejects malformed input at
     /// load time; missing means "unset" and wires as 0.
     #[serde(default)]
@@ -1050,6 +1053,38 @@ keepalive_missed_limit = 3
             matches!(parse(&text), Err(ConfigError::Parse { .. })),
             "expected toml type error for non-numeric latitude"
         );
+    }
+
+    #[test]
+    fn non_finite_or_out_of_range_lat_long_rejected_at_load() {
+        for line in [
+            "latitude = nan",
+            "latitude = inf",
+            "latitude = 90.5",
+            "longitude = -inf",
+            "longitude = -180.5",
+        ] {
+            let text = MINIMAL.replace(
+                "callsign = \"N0CALL\"",
+                &format!("callsign = \"N0CALL\"\n{line}"),
+            );
+            let err = parse(&text).unwrap_err();
+            let ConfigError::Parse { source, .. } = &err else {
+                panic!("{line}: expected parse error, got {err:?}");
+            };
+            assert!(source.to_string().contains("degrees"), "{line}: {source}");
+        }
+    }
+
+    #[test]
+    fn boundary_lat_long_accepted() {
+        let text = MINIMAL.replace(
+            "callsign = \"N0CALL\"",
+            "callsign = \"N0CALL\"\nlatitude = -90.0\nlongitude = 180.0",
+        );
+        let config = parse(&text).unwrap();
+        assert_eq!(config.peer.latitude.map(Latitude::degrees), Some(-90.0));
+        assert_eq!(config.peer.longitude.map(Longitude::degrees), Some(180.0));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 use crate::config::RuntimeConfig;
 use crate::network::NetworkProfile;
+use crate::types::Latitude;
+use crate::types::Longitude;
 use dmr_types::REPEATER_ID_WIRE_LEN;
 use dmr_types::Slot;
 
@@ -81,9 +83,14 @@ fn fmt_str(value: &str, width: usize) -> String {
 }
 
 /// Format a lat/lon field with sign, zero-padded to width, 4 decimal
-/// places.  Clamps out-of-range values to what fits.
+/// places.  Clamps out-of-range values to what fits; a non-finite
+/// value (config rejects these) wires as 0.
 fn fmt_latlon(value: f64, width: usize, limit: f64) -> String {
-    let v = value.clamp(-limit, limit);
+    let v = if value.is_finite() {
+        value.clamp(-limit, limit)
+    } else {
+        0.0
+    };
     let s = format!("{v:+0width$.4}");
     debug_assert_eq!(
         s.len(),
@@ -115,12 +122,12 @@ impl NetworkProfile for Brandmeister {
         // needed.  write! into String never fails.
         write!(payload, "{cc:0COLOR_CODE_WIDTH$}").expect("String::write_str is infallible");
         payload.push_str(&fmt_latlon(
-            r.latitude.unwrap_or(0.0),
+            r.latitude.map_or(0.0, Latitude::degrees),
             LATITUDE_WIDTH,
             MAX_LATITUDE,
         ));
         payload.push_str(&fmt_latlon(
-            r.longitude.unwrap_or(0.0),
+            r.longitude.map_or(0.0, Longitude::degrees),
             LONGITUDE_WIDTH,
             MAX_LONGITUDE,
         ));
@@ -141,7 +148,8 @@ impl NetworkProfile for Brandmeister {
         payload.push_str(&fmt_str(SOFTWARE_ID, SOFTWARE_ID_WIDTH));
         payload.push_str(&fmt_str(PACKAGE_ID, PACKAGE_ID_WIDTH));
 
-        assert_eq!(payload.len(), CONFIG_STRING_LEN);
+        // Every field above is fixed-width by construction.
+        debug_assert_eq!(payload.len(), CONFIG_STRING_LEN);
 
         let mut pkt = Vec::with_capacity(TAG_RPTC.len() + REPEATER_ID_WIRE_LEN + CONFIG_STRING_LEN);
         pkt.extend_from_slice(TAG_RPTC);
@@ -484,6 +492,13 @@ mod tests {
         let out = fmt_latlon(-MAX_LATITUDE, LATITUDE_WIDTH, MAX_LATITUDE);
         assert_eq!(out.len(), LATITUDE_WIDTH);
         assert_eq!(out, "-89.9999");
+    }
+
+    #[test]
+    fn fmt_latlon_non_finite_wires_as_zero() {
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(fmt_latlon(v, LATITUDE_WIDTH, MAX_LATITUDE), "+00.0000");
+        }
     }
 
     #[test]
