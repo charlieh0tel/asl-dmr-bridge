@@ -22,24 +22,33 @@ use tracing::info;
 use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
-/// Upper bound on how long tokio runtime shutdown waits for leftover
-/// `spawn_blocking` work (e.g. a subscriber CSV reload).  The codec
-/// runs on its own detached thread, which is not waited for; its
-/// post-cancel work is bounded by `SHUTDOWN_DRAIN`.
+/// Upper bound on how long tokio runtime shutdown waits, after every
+/// branch has returned, for leftover `spawn_blocking` work (e.g. a
+/// subscriber CSV reload).  Independent of the drain budgets below,
+/// which bound the branches themselves.  The codec runs on its own
+/// detached thread, which is not waited for.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Post-cancel budget for the shutdown drain, from cancel:
-/// - voice_task's codec work in on_shutdown (final partial burst,
-///   decoder / encoder flush); past it codec calls return `Cancelled`
-///   (`VoiceConfig::shutdown_drain`).
-/// - the outbound consumers (Homebrew session, USRP tx), which keep
-///   forwarding so the terminator and unkey reach the peers.  Normally
-///   ends early when voice_task drops its senders; the bound only
-///   guards against a sender that never closes.
-///
-/// Covers one backend I/O timeout (ThumbDV serial / AMBEserver UDP,
-/// 2 s) plus slack.
-const SHUTDOWN_DRAIN: Duration = SHUTDOWN_TIMEOUT;
+/// Post-cancel budget for voice_task's codec work in on_shutdown
+/// (final partial burst, decoder / encoder flush); past it codec calls
+/// return `Cancelled` (`VoiceConfig::shutdown_drain`).  Covers one
+/// backend I/O timeout (ThumbDV serial / AMBEserver UDP, 2 s) plus
+/// slack.
+const CODEC_SHUTDOWN_BUDGET: Duration = Duration::from_secs(3);
+
+/// How much longer the outbound consumers keep draining than the
+/// codec budget.  With a wedged backend, voice_task queues the
+/// terminator / unkey only when the codec budget expires; the
+/// consumers must still be forwarding then.  Covers queuing those
+/// packets plus scheduling skew between where the two deadlines are
+/// anchored (both at roughly cancel time).
+const SHUTDOWN_DRAIN_MARGIN: Duration = Duration::from_millis(500);
+
+/// Post-cancel budget for the outbound consumers (Homebrew session,
+/// USRP tx), which keep forwarding so the terminator and unkey reach
+/// the peers.  Normally ends early when voice_task drops its senders;
+/// the bound only guards against a sender that never closes.
+const SHUTDOWN_DRAIN: Duration = CODEC_SHUTDOWN_BUDGET.saturating_add(SHUTDOWN_DRAIN_MARGIN);
 
 use crate::cli::Args;
 use crate::config::Network;
@@ -553,7 +562,7 @@ async fn async_main() -> anyhow::Result<()> {
         hang_time: config.dmr.hang_time,
         stream_timeout: config.dmr.stream_timeout,
         tx_timeout: config.dmr.tx_timeout,
-        shutdown_drain: SHUTDOWN_DRAIN,
+        shutdown_drain: CODEC_SHUTDOWN_BUDGET,
         repeater_id: config.peer.dmr_id,
         src_id: config.peer.src_id,
         color_code: config.peer.color_code,
@@ -706,6 +715,7 @@ async fn async_main() -> anyhow::Result<()> {
             dmr_to_fm_agc,
             dmr_to_fm_limiter,
             config.diagnostics.pcm_record_dir.clone(),
+            SHUTDOWN_DRAIN,
             cancel.clone(),
         ),
     );

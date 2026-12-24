@@ -215,8 +215,10 @@ pub struct VoiceConfig {
     /// How long codec work may continue after cancel, so `on_shutdown`
     /// can encode / decode the final partial burst and flush codec
     /// lookahead.  Past it, codec calls return `Cancelled` and the
-    /// shutdown proceeds without them.  Match the outbound consumers'
-    /// drain budget: output produced later never reaches the peers.
+    /// shutdown proceeds without them.  Must be strictly shorter than
+    /// the outbound consumers' drain budget: with a wedged backend the
+    /// terminator / unkey are queued only when this budget expires, and
+    /// output queued after the consumers stop never reaches the peers.
     pub shutdown_drain: Duration,
     /// Homebrew-protocol repeater identity, used in the DMRD
     /// `repeater_id` field.

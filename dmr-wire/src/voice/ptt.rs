@@ -171,9 +171,9 @@ pub(crate) struct PttMachine {
     config: VoiceConfig,
     /// Owns the codec; every codec call goes through it, in order.
     codec: CodecThread,
-    /// Codec calls after cancel run until this deadline (set on first
-    /// use after cancel, `config.shutdown_drain` out), then return
-    /// `Cancelled`.  `OnceLock`, not `Cell`: handler futures borrow
+    /// Codec calls after cancel run until this deadline
+    /// (`config.shutdown_drain` from the first of: on_shutdown, or a
+    /// codec call seeing cancel), then return `Cancelled`.  `OnceLock`, not `Cell`: handler futures borrow
     /// `&self` across awaits and must stay `Send`.
     shutdown_deadline: OnceLock<Instant>,
     audio_tx: mpsc::Sender<AudioFrame>,
@@ -1064,6 +1064,10 @@ impl PttMachine {
     }
 
     pub(crate) async fn on_shutdown(&mut self) {
+        // Anchor the codec budget now, not at the first codec call:
+        // a later anchor would let codec work outlast the consumers'
+        // drain, which starts at cancel.
+        let _ = self.shutdown_deadline();
         match self.take_state() {
             PttState::Rx(rx) => {
                 self.emit_clear_metadata();

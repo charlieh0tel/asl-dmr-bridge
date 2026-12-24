@@ -7,6 +7,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -155,10 +156,10 @@ pub(crate) async fn rx_task(
 ///
 /// Cancel does not stop the task directly: it keeps sending, unpaced,
 /// until `rx` closes (voice_task returned after queuing its unkey) or
-/// `SHUTDOWN_DRAIN` elapses.
+/// `drain_budget` elapses.
 #[expect(
     clippy::too_many_arguments,
-    reason = "tx_task is the bridge's USRP-out hub: socket + 2 channel ends + remote addr + tg + byte_swap + agc + record dir + cancel; refactor when there's a clear grouping, not preemptively."
+    reason = "tx_task is the bridge's USRP-out hub: socket + 2 channel ends + remote addr + tg + byte_swap + agc + record dir + drain budget + cancel; refactor when there's a clear grouping, not preemptively."
 )]
 pub(crate) async fn tx_task(
     socket: Arc<UdpSocket>,
@@ -170,6 +171,7 @@ pub(crate) async fn tx_task(
     mut agc: Option<Agc>,
     limiter: Option<Limiter>,
     pcm_record_dir: Option<PathBuf>,
+    drain_budget: Duration,
     cancel: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
     // USRP wire sequence counter; the FM peer treats it as a per-
@@ -197,7 +199,7 @@ pub(crate) async fn tx_task(
         tokio::select! {
             biased;
             _ = cancel.cancelled(), if drain_deadline.is_none() => {
-                drain_deadline = Some(Instant::now() + crate::SHUTDOWN_DRAIN);
+                drain_deadline = Some(Instant::now() + drain_budget);
             }
             event = metadata_rx.recv(), if metadata_open => {
                 let Some(event) = event else {
@@ -334,7 +336,7 @@ pub(crate) async fn tx_task(
             }
             _ = sleep_until(drain_deadline.unwrap_or_else(Instant::now)),
                 if drain_deadline.is_some() => {
-                warn!("USRP tx: shutdown drain timed out after {:?}", crate::SHUTDOWN_DRAIN);
+                warn!("USRP tx: shutdown drain timed out after {drain_budget:?}");
                 finalize_agc_out_call(
                     &mut agc_out_levels,
                     &mut agc_out_recorder,
@@ -588,6 +590,7 @@ mod tests {
                 None,
                 None,
                 None,
+                RECV_TIMEOUT,
                 cancel,
             ),
         )
@@ -607,5 +610,168 @@ mod tests {
         let mut expected = vec![true; VOICE_FRAMES];
         expected.push(false);
         assert_eq!(keyups, expected, "voice tail then unkey");
+    }
+
+    /// Decoder whose `flush` blocks far past any shutdown budget, like
+    /// a wedged ThumbDV.
+    struct StuckFlushDecoder;
+
+    /// How long `StuckFlushDecoder::flush` blocks its thread.
+    const STUCK_FLUSH: Duration = Duration::from_secs(10);
+
+    impl ambe::Decoder for StuckFlushDecoder {
+        fn decode(
+            &mut self,
+            _ambe: Option<&dmr_types::AmbeFrame>,
+        ) -> Result<dmr_types::PcmFrame, ambe::VocoderError> {
+            Ok([0i16; VOICE_SAMPLES])
+        }
+        fn flush(&mut self) -> Result<Vec<dmr_types::PcmFrame>, ambe::VocoderError> {
+            std::thread::sleep(STUCK_FLUSH);
+            Ok(Vec::new())
+        }
+        fn set_gain(&mut self, _out_db: dsp::dB) -> Result<(), ambe::VocoderError> {
+            Ok(())
+        }
+    }
+
+    /// Encoder half for `StuckFlushDecoder`'s codec; never used.
+    struct NullEncoder;
+
+    impl ambe::Encoder for NullEncoder {
+        fn encode(
+            &mut self,
+            _pcm: &dmr_types::PcmFrame,
+        ) -> Result<dmr_types::AmbeFrame, ambe::VocoderError> {
+            Ok(dmr_types::AmbeFrame::default())
+        }
+        fn set_gain(&mut self, _in_db: dsp::dB) -> Result<(), ambe::VocoderError> {
+            Ok(())
+        }
+    }
+
+    fn inbound_dmrd(
+        frame_type: dmr_wire::dmrd::FrameType,
+        dtype_vseq: u8,
+        talkgroup: u32,
+    ) -> dmr_wire::dmrd::Dmrd {
+        dmr_wire::dmrd::Dmrd {
+            seq: 0,
+            src_id: dmr_types::SubscriberId::try_from(1).unwrap(),
+            dst_id: talkgroup,
+            repeater_id: dmr_types::DmrId::try_from(1).unwrap(),
+            slot: dmr_types::Slot::One,
+            call_type: dmr_wire::dmrd::CallType::Group,
+            frame_type,
+            dtype_vseq,
+            stream_id: 0x5150,
+            dmr_data: [0u8; dmr_wire::dmrd::DMR_DATA_SIZE],
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unkey_reaches_peer_when_codec_wedged_at_shutdown() {
+        // Scaled-down codec budget; the real margin on top.
+        const CODEC_BUDGET: Duration = Duration::from_millis(200);
+        const TALKGROUP: u32 = 9;
+        const RECV_TIMEOUT: Duration = Duration::from_secs(5);
+        const VOICE_HEADER: u8 = 1;
+        const CHANNEL_DEPTH: usize = 16;
+
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (dmrd_in_tx, dmrd_in_rx) = mpsc::channel(CHANNEL_DEPTH);
+        let (_audio_in_tx, audio_in_rx) = mpsc::channel(CHANNEL_DEPTH);
+        let (_control_tx, control_rx) = mpsc::channel(CHANNEL_DEPTH);
+        let (audio_out_tx, audio_out_rx) = mpsc::channel(CHANNEL_DEPTH);
+        let (dmrd_out_tx, _dmrd_out_rx) = dmr_wire::voice::outbound::channel(CHANNEL_DEPTH);
+        let (metadata_tx, metadata_rx) = mpsc::channel(CHANNEL_DEPTH);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let voice_config = dmr_wire::voice::VoiceConfig {
+            gateway: dmr_wire::voice::Direction::Both,
+            slot: dmr_types::Slot::One,
+            talkgroup: dmr_types::Talkgroup::try_from(TALKGROUP).unwrap(),
+            call_type: dmr_wire::dmrd::CallType::Group,
+            hang_time: Duration::from_millis(500),
+            stream_timeout: Duration::from_secs(10),
+            tx_timeout: Duration::from_secs(180),
+            shutdown_drain: CODEC_BUDGET,
+            repeater_id: dmr_types::DmrId::try_from(2).unwrap(),
+            src_id: dmr_types::SubscriberId::try_from(2).unwrap(),
+            color_code: dmr_types::ColorCode::try_from(1).unwrap(),
+            callsign: String::new(),
+        };
+        let voice = tokio::spawn(dmr_wire::voice::voice_task(
+            dmrd_in_rx,
+            audio_in_rx,
+            control_rx,
+            audio_out_tx,
+            dmrd_out_tx,
+            metadata_tx,
+            None,
+            None,
+            ambe::Codec::split(Box::new(NullEncoder), Box::new(StuckFlushDecoder)),
+            voice_config,
+            dmr_wire::voice::PttDiagnostics::default(),
+            dmr_wire::voice::PttPolicy::default(),
+            cancel.clone(),
+        ));
+        let tx = tokio::spawn(tx_task(
+            socket,
+            audio_out_rx,
+            metadata_rx,
+            peer.local_addr().unwrap(),
+            TALKGROUP,
+            false,
+            None,
+            None,
+            None,
+            CODEC_BUDGET + crate::SHUTDOWN_DRAIN_MARGIN,
+            cancel.clone(),
+        ));
+
+        // Get voice_task into Rx so on_shutdown flushes the decoder.
+        dmrd_in_tx
+            .send(inbound_dmrd(
+                dmr_wire::dmrd::FrameType::DataSync,
+                VOICE_HEADER,
+                TALKGROUP,
+            ))
+            .await
+            .unwrap();
+        dmrd_in_tx
+            .send(inbound_dmrd(dmr_wire::dmrd::FrameType::Voice, 0, TALKGROUP))
+            .await
+            .unwrap();
+        let mut buf = [0u8; PACKET_SIZE + RECV_SLACK];
+        let mut keyups = Vec::new();
+        loop {
+            let (len, _) = tokio::time::timeout(RECV_TIMEOUT, peer.recv_from(&mut buf))
+                .await
+                .expect("peer recv timed out")
+                .unwrap();
+            let frame = Frame::parse(&buf[..len], false).unwrap();
+            if frame.frame_type != FrameType::Voice {
+                continue;
+            }
+            keyups.push(frame.keyup);
+            if keyups.len() == 1 {
+                // First voice frame out: the burst is in flight.
+                cancel.cancel();
+            }
+            if !frame.keyup {
+                break;
+            }
+        }
+        assert_eq!(keyups.last(), Some(&false), "unkey reached the peer");
+        tokio::time::timeout(RECV_TIMEOUT, voice)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(RECV_TIMEOUT, tx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }
