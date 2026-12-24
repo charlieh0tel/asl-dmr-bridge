@@ -52,8 +52,8 @@ weights_dir = "..."    # required for native_gru; bundled GRU weight files
 ```
 
 The default decoder step (`native_gru`) runs the GRU synthesis loop
-in native Rust using faer.  This is the recommended path for aarch64
-(RPi4) deployments.  The `onnx` step runs the full decoder step
+in native Rust (hand-written SIMD GEMVs via pulp).  This is the
+recommended path for aarch64 (RPi4) deployments.  The `onnx` step runs the full decoder step
 through tract.
 
 **FEC and frame loss**: received frames are Golay-corrected (C0
