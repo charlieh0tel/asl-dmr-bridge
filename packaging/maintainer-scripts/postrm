@@ -15,7 +15,9 @@ if [ "$1" = "purge" ]; then
         # shellcheck disable=SC2086 # word-split the unit list
         deb-systemd-helper purge $UNITS >/dev/null || true
     fi
-    rm -rf /etc/asl-dmr-bridge /var/lib/asl-dmr-bridge
+    # DynamicUser=yes keeps the bridge's StateDirectory under
+    # /var/lib/private.
+    rm -rf /etc/asl-dmr-bridge /var/lib/asl-dmr-bridge /var/lib/private/asl-dmr-bridge
 fi
 
 #DEBHELPER#
