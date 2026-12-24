@@ -150,7 +150,7 @@ only; promote to runtime when an RF reception path needs them.
 Per-handler tests exercise `PttMachine::on_dmrd` / `on_usrp` in
 isolation; these tests spawn the full `voice_task` and drive events
 through real mpsc channels, so the select-loop dispatch,
-spawn_blocking vocoder offload, cancel plumbing, and channel-close
+codec-thread offload, cancel plumbing, and channel-close
 shutdown all run together.  Stub vocoder returns fixed PCM / AMBE.
 
 - `dmr_wire::voice::tests::integration_full_rx_call`: DMRD header +
@@ -163,6 +163,14 @@ shutdown all run together.  Stub vocoder returns fixed PCM / AMBE.
 - `dmr_wire::voice::tests::integration_shutdown_in_tx_emits_terminator`:
   cancel from Tx state flushes any partial burst and emits a DMRD
   terminator.
+- `dmr_wire::voice::tests::integration_cancel_flushes_rx_tail_before_unkey`:
+  cancel from Rx plays out the decoder lookahead tail before the unkey.
+- `dmr_wire::voice::tests::cancel_flush_bounded_by_shutdown_drain`:
+  a flush stuck past `shutdown_drain` is abandoned; the unkey still
+  goes out.
+- `dmr_wire::voice::tests::blocking_decode_does_not_stall_runtime`:
+  on a single-threaded runtime, a decoder that blocks its thread
+  for 100 ms per frame does not stop other tasks from running.
 
 ## Uncovered
 
