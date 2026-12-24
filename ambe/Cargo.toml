@@ -7,7 +7,7 @@ description = "AMBE+2 vocoder backends for asl-dmr-bridge: ThumbDV, AMBEserver, 
 
 [features]
 dynarmic = ["dep:dynarmic-sys"]
-thumbdv = ["dep:serialport"]
+thumbdv = ["dep:serialport", "dv3000-wire/serialport"]
 # Independent of `dynarmic`: the neural decoders (native GRU / ONNX
 # step) need no MD380 firmware.  `open_neural` (neural encode +
 # dynarmic decode) needs both features.

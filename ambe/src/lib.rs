@@ -22,6 +22,7 @@ pub mod test_vectors;
 
 use dmr_types::AmbeFrame;
 use dmr_types::PcmFrame;
+use dv3000_wire::serial::TransportError;
 
 /// Channel-coded AMBE+2 silence frame (`b0=124`, others 0): a valid
 /// silent frame for warm-up / hang padding.  (b0 120-123 are erasure
@@ -57,6 +58,15 @@ pub enum VocoderError {
     /// or its result discarded.
     #[error("cancelled")]
     Cancelled,
+}
+
+impl From<TransportError> for VocoderError {
+    fn from(e: TransportError) -> Self {
+        match e {
+            TransportError::Io(e) => Self::Io(e),
+            TransportError::Timeout(timeout) => Self::Timeout(timeout),
+        }
+    }
 }
 
 /// PCM -> AMBE+2 half of a codec.

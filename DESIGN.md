@@ -162,7 +162,11 @@ DV3000 packet format (shared by ThumbDV and AMBEserver):
   input before each request (so a late reply to a timed-out request
   can't pair with the next one), skip replies of the wrong kind
   (`dv3000_wire::is_reply_to`), and on serial resync past garbage by
-  scanning for the start byte.
+  scanning for the start byte.  The serial side is one transport,
+  `dv3000_wire::serial::SerialTransport`, used by the `ambe` ThumbDV
+  backends and the `ambeserver` serial relay.  It lives in the wire
+  crate (not `ambe`) because it is framing only, with no vocoder
+  semantics, and both consumers already depend on the wire crate.
 
 `Codec::reset()` is called at every PTT-up boundary so a new stream
 doesn't inherit the previous stream's per-stream state.
