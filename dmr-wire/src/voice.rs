@@ -259,8 +259,8 @@ pub struct PttPolicy {
 /// Infallible by design: all exit paths are graceful (cancel, channel
 /// close).  Per-frame errors (decode, send) are logged and the loop
 /// continues.  Kept as an ordinary `async fn` returning `()` so the
-/// `dmr` module has no dependency on `anyhow`; main.rs wraps it for
-/// `try_join!`.
+/// `dmr` module has no dependency on `anyhow`; main.rs wraps it as
+/// one of the bridge's spawned branch tasks.
 #[expect(
     clippy::too_many_arguments,
     reason = "voice_task is the bridge's central wiring point: 4 channel ends + optional callsign lookup + vocoder + config + cancel; refactoring into a struct adds indirection without simplifying any single call site."

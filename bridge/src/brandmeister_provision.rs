@@ -47,9 +47,9 @@ pub(crate) async fn provision(config: &RuntimeConfig) {
 /// bridge is up get corrected on the next pass.  Initial provisioning
 /// is the caller's job; this timer skips the immediate tick.
 ///
-/// Runs as a try_join! branch on the main task so panics propagate
-/// up cleanly (process exits, systemd restarts).  All work is async
-/// reqwest -- no blocking, no separate task needed.
+/// Runs as a bridge branch (its own task) so a panic shuts the bridge
+/// down and is re-raised from main (process exits, systemd restarts).
+/// All work is async reqwest -- no blocking.
 pub(crate) async fn periodic_provision(
     device_id: DmrId,
     api_config: ResolvedBrandmeisterApiConfig,
