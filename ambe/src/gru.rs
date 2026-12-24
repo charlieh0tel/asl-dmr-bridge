@@ -97,17 +97,23 @@ impl Rng {
     }
 }
 
-/// Sample one index from `logits` with temperature `t` via stable softmax + CDF.
-/// Two passes over `logits`; no heap allocation.
+/// Sample one index from `logits` (MU_CHANNELS long) with temperature
+/// `t` via stable softmax + CDF.  One exp per logit, into a stack
+/// buffer; no heap allocation.
 #[cfg(feature = "neural")]
 pub(crate) fn sample_logits(logits: &[f32], temperature: f32, rng: &mut Rng) -> usize {
+    debug_assert_eq!(logits.len(), MU_CHANNELS);
     let inv_t = 1.0 / temperature;
     let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let z: f32 = logits.iter().map(|&v| ((v - max) * inv_t).exp()).sum();
+    let mut weights = [0f32; MU_CHANNELS];
+    for (p, &v) in weights.iter_mut().zip(logits) {
+        *p = ((v - max) * inv_t).exp();
+    }
+    let z: f32 = weights.iter().sum();
     let threshold = rng.next_f32() * z;
     let mut cdf = 0.0f32;
-    for (i, &v) in logits.iter().enumerate() {
-        cdf += ((v - max) * inv_t).exp();
+    for (i, &p) in weights.iter().enumerate() {
+        cdf += p;
         if cdf >= threshold {
             return i;
         }
@@ -256,8 +262,9 @@ pub(crate) fn precompute_cond(cond: &[f32], w: &GruWeights, s: &mut GruWorkspace
 }
 
 /// GRU + FC step: given the previous µ-law code and hidden state,
-/// produce the next µ-law code.  `h` is updated in-place; `s` is a
-/// workspace buffer (no heap allocation).  Caller must have called
+/// write the next code's logits to `s.logits` (pick with `argmax_mu`
+/// or `sample_logits`).  `h` is updated in-place; `s` is a workspace
+/// buffer (no heap allocation).  Caller must have called
 /// `precompute_cond` for the current frame before entering the loop.
 ///
 /// PyTorch GRU convention:
@@ -266,11 +273,11 @@ pub(crate) fn precompute_cond(cond: &[f32], w: &GruWeights, s: &mut GruWorkspace
 ///   n = tanh(W_in @ x + b_in + r * (W_hn @ h + b_hn))
 ///   h' = (1 - z) * n + z * h
 ///   a  = tanh(fc1 @ h' + fc1_bias)
-///   next_mu = argmax(fc2 @ a + fc2_bias)
+///   logits = fc2 @ a + fc2_bias
 ///
 /// x = concat(embed[prev_mu], cond); the cond part (with biases) comes
 /// from `precompute_cond`, the embed part from the `embed_proj` table.
-pub(crate) fn gru_step(prev_mu: u8, h: &mut [f32], w: &GruWeights, s: &mut GruWorkspace) -> u8 {
+pub(crate) fn gru_step(prev_mu: u8, h: &mut [f32], w: &GruWeights, s: &mut GruWorkspace) {
     let hidden = w.hidden;
     let gate_rows = GATES * hidden;
     let mu = usize::from(prev_mu);
@@ -306,11 +313,14 @@ pub(crate) fn gru_step(prev_mu: u8, h: &mut [f32], w: &GruWeights, s: &mut GruWo
     for (v, &b) in s.logits.iter_mut().zip(w.fc2_bias.iter()) {
         *v += b;
     }
+}
 
-    // next_mu = argmax(logits)
+/// Greedy next µ-law code: the first maximal logit, ties going to
+/// MU_SILENCE.
+fn argmax_mu(logits: &[f32]) -> u8 {
     let mut best_i = usize::from(MU_SILENCE);
-    let mut best_v = s.logits[best_i];
-    for (i, &v) in s.logits.iter().enumerate() {
+    let mut best_v = logits[best_i];
+    for (i, &v) in logits.iter().enumerate() {
         if v > best_v {
             best_v = v;
             best_i = i;
@@ -582,11 +592,11 @@ impl NativeGruDecoder {
         let mut prev_mu = self.prev_mu;
         let use_sampling = self.sample_temperature > 0.0;
         for s in out.iter_mut() {
-            let argmax_mu = gru_step(prev_mu, &mut self.h, &self.weights, &mut self.scratch);
+            gru_step(prev_mu, &mut self.h, &self.weights, &mut self.scratch);
             let next_mu = if use_sampling {
                 sample_logits(&self.scratch.logits, self.sample_temperature, &mut self.rng) as u8
             } else {
-                argmax_mu
+                argmax_mu(&self.scratch.logits)
             };
             *s = ulaw_decode(next_mu);
             prev_mu = next_mu;
@@ -765,7 +775,8 @@ mod tests {
 
         precompute_cond(cond, weights, workspace);
         for step in 0..steps {
-            let next_native = gru_step(prev_mu_native, &mut h_native, weights, workspace);
+            gru_step(prev_mu_native, &mut h_native, weights, workspace);
+            let next_native = argmax_mu(&workspace.logits);
 
             let mu_t = tract_ndarray::arr1(&[prev_mu_onnx]).into_tensor();
             let cond_t = tract_ndarray::Array2::from_shape_vec((1, COND_DIM), cond.to_vec())
