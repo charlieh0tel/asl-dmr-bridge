@@ -39,6 +39,7 @@ use super::dmrd::FrameType;
 
 use outbound::DmrdOutSender;
 
+mod codec_thread;
 mod diagnostics;
 pub mod outbound;
 mod ptt;
@@ -211,6 +212,12 @@ pub struct VoiceConfig {
     pub hang_time: Duration,
     pub stream_timeout: Duration,
     pub tx_timeout: Duration,
+    /// How long codec work may continue after cancel, so `on_shutdown`
+    /// can encode / decode the final partial burst and flush codec
+    /// lookahead.  Past it, codec calls return `Cancelled` and the
+    /// shutdown proceeds without them.  Match the outbound consumers'
+    /// drain budget: output produced later never reaches the peers.
+    pub shutdown_drain: Duration,
     /// Homebrew-protocol repeater identity, used in the DMRD
     /// `repeater_id` field.
     pub repeater_id: DmrId,

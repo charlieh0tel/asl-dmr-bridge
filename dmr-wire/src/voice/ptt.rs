@@ -1,13 +1,13 @@
 //! Voice PTT state machine.
 //!
-//! Owns mutable call state, the shared codec, the outbound channels,
-//! and the cancellation token.  The outer `voice_task` select loop
+//! Owns mutable call state, the codec thread handle, the outbound
+//! channels, and the cancellation token.  The outer `voice_task` select loop
 //! dispatches events (`on_dmrd`, `on_audio`, `on_timeout`,
 //! `on_shutdown`) to methods here; each method fully owns its state
 //! transitions.  Tests construct a `PttMachine` directly and drive
 //! events without spinning up the full select loop.
 
-use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use dsp::biquad::BiquadCascade;
@@ -60,15 +60,12 @@ use super::SILENCE;
 use super::VoiceConfig;
 use super::build_dmrd;
 use super::check_voice_lc;
+use super::codec_thread::CodecThread;
 use super::make_unkey_frame;
 use super::make_voice_frame;
 use super::matches_config;
 use super::new_stream_id;
 use super::outbound::DmrdOutSender;
-
-/// `std::sync::Mutex` (not tokio's async Mutex): the lock is held only
-/// inside `block_in_place`, never across an `.await` point.
-type SharedVocoder = Mutex<Codec>;
 
 /// Beyond this gap, frame-repeat compensation costs more wire
 /// RTT than the burst budget allows and sounds broken past
@@ -78,8 +75,8 @@ const GAP_BOUNDARY_PACKETS: u8 = 3;
 
 /// A single encode or decode call that takes longer than this
 /// will be logged at WARN level.  Even moderate overruns accumulate
-/// into audible gaps because tx_task resets its pacing anchor on
-/// each late frame.
+/// into audible gaps: usrp tx_task paces from its last deadline, so
+/// a late frame plays late and the shortfall is never made up.
 const TRANSCODE_BUDGET: Duration = Duration::from_millis(20);
 
 pub(crate) struct RxCall {
@@ -172,7 +169,13 @@ impl StatsEmitter {
 
 pub(crate) struct PttMachine {
     config: VoiceConfig,
-    vocoder: SharedVocoder,
+    /// Owns the codec; every codec call goes through it, in order.
+    codec: CodecThread,
+    /// Codec calls after cancel run until this deadline (set on first
+    /// use after cancel, `config.shutdown_drain` out), then return
+    /// `Cancelled`.  `OnceLock`, not `Cell`: handler futures borrow
+    /// `&self` across awaits and must stay `Send`.
+    shutdown_deadline: OnceLock<Instant>,
     audio_tx: mpsc::Sender<AudioFrame>,
     /// Single ordered DMRD queue to the network; see `outbound`.
     dmrd_out: DmrdOutSender,
@@ -236,7 +239,8 @@ impl PttMachine {
         }
         Self {
             config,
-            vocoder: Mutex::new(vocoder),
+            codec: CodecThread::spawn(vocoder),
+            shutdown_deadline: OnceLock::new(),
             audio_tx,
             dmrd_out,
             metadata_tx,
@@ -337,12 +341,12 @@ impl PttMachine {
         }
     }
 
-    // --- Vocoder (spawn_blocking + cancel race) ---
+    // --- Vocoder (codec thread + shutdown budget) ---
 
-    /// Vocoder panic / poisoned Mutex is unrecoverable: chip protocol
-    /// state is mid-frame and decoder predictor history is corrupt.
-    /// Cancel the task so `voice_task` exits via `on_shutdown` and
-    /// peers see a clean call-end before the supervisor restarts us.
+    /// Codec thread died (a codec call panicked): chip protocol state
+    /// is mid-frame and decoder predictor history is corrupt.  Cancel
+    /// the task so `voice_task` exits via `on_shutdown` and peers see
+    /// a clean call-end before the supervisor restarts us.
     fn fatal_vocoder(&self, what: &str) {
         if !self.cancel.is_cancelled() {
             tracing::error!("vocoder unusable: {what}; cancelling voice_task");
@@ -350,31 +354,46 @@ impl PttMachine {
         }
     }
 
-    /// Run `op` on the codec inside `block_in_place`, refusing with
-    /// `Cancelled` before and after if the task is shutting down.  A
-    /// panic in `op` is fatal (`fatal_vocoder`) and surfaces as
-    /// `on_panic`.
-    fn run_codec<T>(
+    /// End of the post-cancel codec budget; fixed on first call.
+    fn shutdown_deadline(&self) -> Instant {
+        *self
+            .shutdown_deadline
+            .get_or_init(|| Instant::now() + self.config.shutdown_drain)
+    }
+
+    /// Run `op` on the codec thread and await the result.  After
+    /// cancel, calls still run (so `on_shutdown` can play out tails)
+    /// until `shutdown_deadline`; past it they return `Cancelled`,
+    /// so a wedged backend cannot hold up exit.  A dead codec thread
+    /// is fatal (`fatal_vocoder`) and surfaces as `on_panic`.
+    async fn run_codec<T: Send + 'static>(
         &self,
         what: &'static str,
         on_panic: fn(String) -> VocoderError,
-        op: impl FnOnce(&mut Codec) -> Result<T, VocoderError>,
+        op: impl FnOnce(&mut Codec) -> Result<T, VocoderError> + Send + 'static,
     ) -> Result<T, VocoderError> {
-        if self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled() && Instant::now() >= self.shutdown_deadline() {
             return Err(VocoderError::Cancelled);
         }
-        let result = tokio::task::block_in_place(|| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                op(&mut self.vocoder.lock().expect("vocoder mutex poisoned"))
-            }))
-        });
-        match result {
-            Ok(_) if self.cancel.is_cancelled() => Err(VocoderError::Cancelled),
-            Ok(r) => r,
-            Err(_) => {
+        let budget = async {
+            self.cancel.cancelled().await;
+            tokio::time::sleep_until(self.shutdown_deadline()).await;
+        };
+        tokio::select! {
+            biased;
+            reply = self.codec.call(op) => reply.unwrap_or_else(|_| {
                 self.fatal_vocoder(&format!("{what} panic"));
                 Err(on_panic("vocoder panic".into()))
-            }
+            }),
+            () = budget => Err(VocoderError::Cancelled),
+        }
+    }
+
+    /// Queue `op` on the codec thread without waiting; later calls
+    /// run after it.  A dead codec thread is fatal.
+    fn post_codec(&self, what: &'static str, op: impl FnOnce(&mut Codec) + Send + 'static) {
+        if self.codec.post(op).is_err() {
+            self.fatal_vocoder(&format!("{what}: codec thread gone"));
         }
     }
 
@@ -382,14 +401,18 @@ impl PttMachine {
     /// known-missing slot in the stream (RX seq gap), so the
     /// vocoder advances state and synthesizes compensation.
     async fn decode(&self, ambe: Option<AmbeFrame>) -> Result<PcmFrame, VocoderError> {
-        self.run_codec("decode", VocoderError::Decode, |c| c.decode(ambe.as_ref()))
+        self.run_codec("decode", VocoderError::Decode, move |c| {
+            c.decode(ambe.as_ref())
+        })
+        .await
     }
 
     async fn encode(&mut self, mut pcm: PcmFrame) -> Result<AmbeFrame, VocoderError> {
         if let Some(f) = self.pre_encode_filter.as_mut() {
             f.process_pcm(&mut pcm);
         }
-        self.run_codec("encode", VocoderError::Encode, |c| c.encode(&pcm))
+        self.run_codec("encode", VocoderError::Encode, move |c| c.encode(&pcm))
+            .await
     }
 
     /// End of an RX stream: play out the decoder's lookahead tail,
@@ -400,6 +423,7 @@ impl PttMachine {
             .run_codec("decoder flush", VocoderError::Decode, |c| {
                 c.decoder().flush()
             })
+            .await
             .unwrap_or_else(|e| {
                 warn!(stream_id, "decoder flush: {e}");
                 Vec::new()
@@ -433,18 +457,15 @@ impl PttMachine {
     /// Hook fired at every PTT-up boundary -- both TX (new TxCall)
     /// and RX (new stream-id, including implicit start from
     /// Idle/RxHang).
+    /// Queued, not awaited: the codec thread runs it before any
+    /// later encode / decode.
     fn on_ptt_up(&self) {
-        match self.vocoder.lock() {
-            Ok(mut g) => g.reset(),
-            Err(_) => self.fatal_vocoder("on_ptt_up: mutex poisoned"),
-        }
+        self.post_codec("on_ptt_up", Codec::reset);
     }
 
-    async fn warm_decoder_cache(&self) {
-        tokio::task::block_in_place(|| match self.vocoder.lock() {
-            Ok(mut g) => g.warm_cache(),
-            Err(_) => self.fatal_vocoder("warm_decoder_cache: mutex poisoned"),
-        });
+    /// Queued like `on_ptt_up`.
+    fn warm_decoder_cache(&self) {
+        self.post_codec("warm_decoder_cache", Codec::warm_cache);
     }
 
     // --- TX burst builders ---
@@ -637,9 +658,12 @@ impl PttMachine {
             }
         }
         let t0 = Instant::now();
-        let tail = match self.run_codec("encoder flush", VocoderError::Encode, |c| {
-            c.encoder().flush()
-        }) {
+        let tail = match self
+            .run_codec("encoder flush", VocoderError::Encode, |c| {
+                c.encoder().flush()
+            })
+            .await
+        {
             Ok(tail) => tail,
             Err(e) => {
                 warn!(stream_id = tx.stream_id, "encoder flush: {e}");
@@ -714,7 +738,7 @@ impl PttMachine {
                 self.stats
                     .call_start(CallDirection::DmrToFm, pkt.src_id, pkt.dst_id, pkt.slot);
                 self.on_ptt_up();
-                self.warm_decoder_cache().await;
+                self.warm_decoder_cache();
                 self.on_rx_call_start(pkt.stream_id);
                 self.state = PttState::Rx(RxCall {
                     stream_id: pkt.stream_id,
@@ -796,7 +820,7 @@ impl PttMachine {
                 }
                 if emit_call_start {
                     self.on_ptt_up();
-                    self.warm_decoder_cache().await;
+                    self.warm_decoder_cache();
                     self.on_rx_call_start(pkt.stream_id);
                     self.stats
                         .call_start(CallDirection::DmrToFm, pkt.src_id, pkt.dst_id, pkt.slot);

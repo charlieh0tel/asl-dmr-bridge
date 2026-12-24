@@ -160,6 +160,7 @@ fn test_voice_config() -> VoiceConfig {
         hang_time: Duration::from_millis(500),
         stream_timeout: Duration::from_secs(10),
         tx_timeout: Duration::from_secs(180),
+        shutdown_drain: Duration::from_secs(1),
         repeater_id: DmrId::try_from(12345).unwrap(),
         src_id: SubscriberId::try_from(12345).unwrap(),
         color_code: ColorCode::try_from(1).unwrap(),
@@ -999,7 +1000,7 @@ async fn terminator_for_other_stream_keeps_rx() {
 
 // --- Integration tests: spawn the real voice_task and drive it
 // --- through actual mpsc channels, so the select-loop dispatch,
-// --- spawn_blocking, cancel plumbing, and channel-close shutdown
+// --- codec thread, cancel plumbing, and channel-close shutdown
 // --- all exercise alongside the per-handler unit tests above.
 
 struct Rig {
@@ -1014,7 +1015,10 @@ struct Rig {
 
 impl Rig {
     fn start() -> Self {
-        let cfg = test_voice_config();
+        Self::start_with(Codec::joint(StubVocoder), test_voice_config())
+    }
+
+    fn start_with(codec: Codec, cfg: VoiceConfig) -> Self {
         let (dmrd_in, dmrd_rx) = mpsc::channel(16);
         let (audio_in, audio_rx) = mpsc::channel(16);
         let (control_in, control_rx) = mpsc::channel(16);
@@ -1031,7 +1035,7 @@ impl Rig {
             metadata_tx,
             None,
             None,
-            Codec::joint(StubVocoder),
+            codec,
             cfg,
             PttDiagnostics::default(),
             PttPolicy::default(),
@@ -1377,4 +1381,109 @@ async fn vocoder_panic_cancels_voice_task() {
         cancel.is_cancelled(),
         "vocoder panic must cancel the task for orderly shutdown"
     );
+}
+
+/// Per-call stall of `SlowDecoder` / `StuckFlushDecoder`.
+const CODEC_STALL: Duration = Duration::from_millis(100);
+
+/// Decoder that blocks its thread on every call, like a ThumbDV
+/// waiting out a serial timeout.
+struct SlowDecoder;
+
+impl Decoder for SlowDecoder {
+    fn decode(&mut self, _ambe: Option<&AmbeFrame>) -> Result<PcmFrame, ambe::VocoderError> {
+        std::thread::sleep(CODEC_STALL);
+        Ok([1000i16; VOICE_SAMPLES])
+    }
+    fn set_gain(&mut self, _out_db: dsp::dB) -> Result<(), ambe::VocoderError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn blocking_decode_does_not_stall_runtime() {
+    // One runtime thread: if a decode blocked it, this task could not
+    // tick until the whole burst was decoded.
+    const TICK: Duration = Duration::from_millis(5);
+    let mut rig = Rig::start_with(
+        Codec::split(Box::new(StubVocoder), Box::new(SlowDecoder)),
+        test_voice_config(),
+    );
+    rig.dmrd_in.send(header_dmrd(0x51)).await.unwrap();
+    rig.dmrd_in.send(voice_dmrd(0x51)).await.unwrap();
+    let mut ticks = 0u32;
+    let mut frames = 0;
+    while frames < FRAMES_PER_BURST {
+        tokio::time::sleep(TICK).await;
+        ticks += 1;
+        while rig.audio_out.try_recv().is_ok() {
+            frames += 1;
+        }
+    }
+    // Burst takes FRAMES_PER_BURST * CODEC_STALL = 300 ms = ~60 ticks.
+    assert!(ticks >= 20, "runtime stalled during decode: {ticks} ticks");
+    rig.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn integration_cancel_flushes_rx_tail_before_unkey() {
+    let mut rig = Rig::start_with(
+        Codec::split(Box::new(StubVocoder), Box::new(TailDecoder)),
+        test_voice_config(),
+    );
+    rig.dmrd_in.send(header_dmrd(0x61)).await.unwrap();
+    rig.dmrd_in.send(voice_dmrd(0x61)).await.unwrap();
+    // Let the burst decode so cancel lands in Rx, not mid-handler.
+    let mut frames = Vec::new();
+    while frames.len() < FRAMES_PER_BURST {
+        frames.push(rig.audio_out.recv().await.unwrap());
+    }
+    rig.cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(1), rig.handle)
+        .await
+        .expect("voice_task exits")
+        .unwrap();
+    assert_tail_precedes_unkey(&mut rig.audio_out, 0x61);
+}
+
+/// Decoder whose `flush` blocks past any shutdown budget.
+struct StuckFlushDecoder;
+
+impl Decoder for StuckFlushDecoder {
+    fn decode(&mut self, _ambe: Option<&AmbeFrame>) -> Result<PcmFrame, ambe::VocoderError> {
+        Ok([1000i16; VOICE_SAMPLES])
+    }
+    fn flush(&mut self) -> Result<Vec<PcmFrame>, ambe::VocoderError> {
+        std::thread::sleep(CODEC_STALL * 20);
+        Ok(vec![[TAIL_SAMPLE; VOICE_SAMPLES]; TAIL_FRAMES])
+    }
+    fn set_gain(&mut self, _out_db: dsp::dB) -> Result<(), ambe::VocoderError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_flush_bounded_by_shutdown_drain() {
+    let cfg = VoiceConfig {
+        shutdown_drain: CODEC_STALL,
+        ..test_voice_config()
+    };
+    let mut rig = Rig::start_with(
+        Codec::split(Box::new(StubVocoder), Box::new(StuckFlushDecoder)),
+        cfg,
+    );
+    rig.dmrd_in.send(header_dmrd(0x71)).await.unwrap();
+    rig.dmrd_in.send(voice_dmrd(0x71)).await.unwrap();
+    let _ = rig.drain_audio().await;
+    let t0 = Instant::now();
+    rig.cancel.cancel();
+    tokio::time::timeout(CODEC_STALL * 10, rig.handle)
+        .await
+        .expect("stuck flush must not outlast shutdown_drain")
+        .unwrap();
+    assert!(t0.elapsed() >= CODEC_STALL, "budget not honored");
+    // Tail abandoned, unkey still sent.
+    let tail = drain_with_idle_timeout(&mut rig.audio_out).await;
+    assert_eq!(tail.len(), 1, "got {tail:?}");
+    assert!(!tail[0].keyup);
 }

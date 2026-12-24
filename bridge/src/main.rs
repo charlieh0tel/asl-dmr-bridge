@@ -478,9 +478,13 @@ async fn async_main() -> anyhow::Result<()> {
     let profile = make_profile(&config.network.profile);
     let mut vocoder = make_vocoder(&config.vocoder).await?;
     // Pay JIT init now rather than inside the first call, where it
-    // stalls every task in the join! below.  Must follow
-    // make_vocoder: neural model load has to precede dynarmic init.
-    tokio::task::block_in_place(|| vocoder.warm_cache());
+    // delays the first frame.  Must follow make_vocoder: neural model
+    // load has to precede dynarmic init.
+    let mut vocoder = tokio::task::spawn_blocking(move || {
+        vocoder.warm_cache();
+        vocoder
+    })
+    .await?;
     vocoder.set_gain(
         dsp::dB(config.gain.fm_to_dmr_db),
         dsp::dB(config.gain.dmr_to_fm_db),
@@ -501,6 +505,7 @@ async fn async_main() -> anyhow::Result<()> {
         hang_time: config.dmr.hang_time,
         stream_timeout: config.dmr.stream_timeout,
         tx_timeout: config.dmr.tx_timeout,
+        shutdown_drain: SHUTDOWN_DRAIN,
         repeater_id: config.peer.dmr_id,
         src_id: config.peer.src_id,
         color_code: config.peer.color_code,
