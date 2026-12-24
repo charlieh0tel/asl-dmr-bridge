@@ -108,7 +108,7 @@ pub(crate) fn sample_logits(logits: &[f32], temperature: f32, rng: &mut Rng) -> 
     let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let mut weights = [0f32; MU_CHANNELS];
     for (p, &v) in weights.iter_mut().zip(logits) {
-        *p = ((v - max) * inv_t).exp();
+        *p = exp((v - max) * inv_t);
     }
     let z: f32 = weights.iter().sum();
     let threshold = rng.next_f32() * z;
@@ -298,15 +298,16 @@ pub(crate) fn gru_step(prev_mu: u8, h: &mut [f32], w: &GruWeights, s: &mut GruWo
     let (r, z) = rz.split_at(hidden);
 
     // n = tanh(x-part + r * (h-part + b_hn)); h' = (1 - z) * n + z * h
-    for (i, h_i) in h.iter_mut().enumerate() {
-        let n = (n_x[i] + r[i] * (n_h[i] + w.b_hn[i])).tanh();
-        *h_i = (1.0 - z[i]) * n + z[i] * *h_i;
+    let n_in = n_x.iter().zip(n_h).zip(r).zip(w.b_hn.iter());
+    for ((h_i, &z_i), (((&x, &hn), &r_i), &b)) in h.iter_mut().zip(z).zip(n_in) {
+        let n = tanh(x + r_i * (hn + b));
+        *h_i = (1.0 - z_i) * n + z_i * *h_i;
     }
 
     // dual FC: a = tanh(fc1 @ h' + fc1_bias)
     gemv(&w.fc1_weight, h, &mut s.a);
     for (v, &b) in s.a.iter_mut().zip(w.fc1_bias.iter()) {
-        *v = (*v + b).tanh();
+        *v = tanh(*v + b);
     }
 
     // logits = fc2 @ a + fc2_bias
@@ -409,9 +410,55 @@ impl WithSimd for Gemv<'_> {
     }
 }
 
+// `exp` constants (Cephes `expf`): ln 2 split hi + lo for exact range
+// reduction, and the input range whose result stays a normal f32.
+const LN2_HI: f32 = 0.693_359_4;
+const LN2_LO: f32 = -2.121_944_4e-4;
+const EXP_MIN: f32 = -87.0;
+const EXP_MAX: f32 = 88.0;
+/// 1.5 * 2^23: adding then subtracting it rounds an f32 to the nearest
+/// integer, and the sum's low mantissa bits hold that integer.
+const ROUND_MAGIC: f32 = 12_582_912.0;
+/// Cephes `expf` polynomial P, e^r ~= 1 + r + r^2 P(r) over
+/// |r| <= ln2/2; highest degree first.
+const EXP_POLY: [f32; 6] = [
+    1.987_569_1e-4,
+    1.398_199_9e-3,
+    8.333_452e-3,
+    4.166_579_6e-2,
+    1.666_666_5e-1,
+    0.5,
+];
+/// IEEE 754 single: exponent bias and mantissa width.
+const F32_EXP_BIAS: u32 = 127;
+const F32_MANTISSA_BITS: u32 = 23;
+
+/// e^x within a few ulp (Cephes `expf`), for x clamped to
+/// [EXP_MIN, EXP_MAX].  Branch-free and libm-free, so the step's
+/// activation loops autovectorize (NEON on aarch64).
+#[inline(always)]
+fn exp(x: f32) -> f32 {
+    let x = x.clamp(EXP_MIN, EXP_MAX);
+    let t = x * std::f32::consts::LOG2_E + ROUND_MAGIC;
+    let n = t - ROUND_MAGIC;
+    let r = x - n * LN2_HI - n * LN2_LO;
+    let p = EXP_POLY.iter().fold(0.0, |p, &c| p * r + c);
+    // 2^n from n's bits in t; wrapping keeps negative n's low bits.
+    let n_bits = t.to_bits().wrapping_sub(ROUND_MAGIC.to_bits());
+    let pow2_n = f32::from_bits(n_bits.wrapping_add(F32_EXP_BIAS) << F32_MANTISSA_BITS);
+    (p * r * r + r + 1.0) * pow2_n
+}
+
 #[inline(always)]
 fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
+    1.0 / (1.0 + exp(-x))
+}
+
+/// tanh via `exp`; absolute error ~1e-7 (relative error grows near 0,
+/// which the GRU's absolute tolerances don't see).
+#[inline(always)]
+fn tanh(x: f32) -> f32 {
+    1.0 - 2.0 / (exp(2.0 * x) + 1.0)
 }
 
 /// Return a silence PCM frame with output gain applied.
@@ -763,6 +810,30 @@ mod tests {
         for w in samples.windows(2) {
             assert!(w[1] >= w[0], "not monotone at {} -> {}", w[0], w[1]);
         }
+    }
+
+    /// Max abs error of `f` vs `reference` on a grid over [lo, hi],
+    /// relative to max(1, |reference|).
+    fn approx_err(f: fn(f32) -> f32, reference: fn(f32) -> f32, lo: f32, hi: f32) -> f32 {
+        const POINTS: u16 = 20_000;
+        (0..=POINTS)
+            .map(|i| lo + (hi - lo) * f32::from(i) / f32::from(POINTS))
+            .map(|x| (f(x) - reference(x)).abs() / reference(x).abs().max(1.0))
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn activations_match_libm() {
+        let exp_err = approx_err(exp, f32::exp, EXP_MIN, EXP_MAX);
+        let sigmoid_err = approx_err(sigmoid, |x| 1.0 / (1.0 + (-x).exp()), -30.0, 30.0);
+        let tanh_err = approx_err(tanh, f32::tanh, -20.0, 20.0);
+        eprintln!("exp {exp_err:.1e} sigmoid {sigmoid_err:.1e} tanh {tanh_err:.1e}");
+        assert!(exp_err < 1e-6, "exp error {exp_err:.1e}");
+        assert!(sigmoid_err < 1e-6, "sigmoid error {sigmoid_err:.1e}");
+        assert!(tanh_err < 1e-6, "tanh error {tanh_err:.1e}");
+        assert_eq!(exp(-1000.0), exp(EXP_MIN));
+        assert_eq!(tanh(1000.0), 1.0);
+        assert_eq!(tanh(-1000.0), -1.0);
     }
 
     /// Run `steps` GRU steps with constant `cond`, comparing native and ONNX
