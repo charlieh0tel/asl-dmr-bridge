@@ -10,6 +10,8 @@ Rebase-merge rewrites commit SHAs, so tag only after the merge.
 5. Optional local build:
    `cargo build --release --workspace --features dynarmic,neural &&
    cargo deb -p asl-dmr-bridge --no-build`
+   (adds dynarmic, unlike the published deb, which CI builds with
+   default features)
 6. Push the branch and open a PR; rebase-merge it once checks pass.
 7. `git switch main && git pull --ff-only`, then tag the merged
    release commit and push only that tag:

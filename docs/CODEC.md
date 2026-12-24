@@ -38,11 +38,11 @@ are independently configured under `[vocoder.neural]`:
 
 - `encoder_backend` (default `neural`): ONNX encoder selected by
   `encoder_model_path`.
-- `decoder_backend` (default `dynarmic`): decode path; one of
+- `decoder_backend` (default `neural`): decode path; one of
   `neural`, `dynarmic`, `thumbdv`, or `ambeserver`.
 
-When `decoder_backend = "neural"`, a `[vocoder.neural.decoder]`
-sub-section is required:
+When `decoder_backend = "neural"` (the default), a
+`[vocoder.neural.decoder]` sub-section is required:
 
 ```toml
 [vocoder.neural.decoder]

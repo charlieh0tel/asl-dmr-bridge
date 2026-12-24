@@ -280,7 +280,7 @@ pub fn open_neural_encoder(model_path: &std::path::Path) -> Result<Box<dyn Encod
 }
 
 /// Neural encoder from an ONNX model file, dynarmic decoder.
-#[cfg(feature = "neural")]
+#[cfg(all(feature = "neural", feature = "dynarmic"))]
 pub fn open_neural(model_path: &std::path::Path) -> Result<Codec, VocoderError> {
     Ok(Codec::split(
         open_neural_encoder(model_path)?,

@@ -101,7 +101,7 @@ fn run_parity(bundle: &str, pass_threshold: f64) {
         warmup * PCM_SAMPLES,
     );
 
-    let mut v = ambe::open_neural(&paths.model).expect("open neural");
+    let mut v = ambe::open_neural_encoder(&paths.model).expect("open neural");
 
     let mut total_bits = 0usize;
     let mut matching_bits = 0usize;

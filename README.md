@@ -40,7 +40,8 @@ Feature flags:
   debs** -- source builds only.
 - `--features neural` -- neural encoder + decoder backend via tract-loaded
   ONNX.  Encode and decode independently configurable via
-  `[vocoder.neural]`; default decode is `dynarmic`.
+  `[vocoder.neural]`; default decode is the native-Rust neural decoder.
+  Independent of `dynarmic`.
 
 Combinable: `--features thumbdv,neural,dynarmic`.
 
