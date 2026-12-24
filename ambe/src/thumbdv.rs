@@ -7,7 +7,10 @@ use std::io;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
+#[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -56,32 +59,61 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 /// failing a stalled chip within ~2 bursts instead of seconds.
 const VOICE_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// sysfs `latency_timer` for serial device `path`.  Resolves symlinks
+/// first so `/dev/serial/by-id/...` maps to its `ttyUSBn`.
+#[cfg(target_os = "linux")]
+fn latency_timer_path(path: &str) -> std::io::Result<PathBuf> {
+    let device = std::fs::canonicalize(path)?;
+    let dev_name = device.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no file name", device.display()),
+        )
+    })?;
+    Ok(Path::new("/sys/bus/usb-serial/devices")
+        .join(dev_name)
+        .join("latency_timer"))
+}
+
 /// Check that the FTDI latency_timer is configured for low latency.
 /// Since kernel 4.4.52 the default is 16ms, too slow for ThumbDV.
 /// We only detect and reject; setting it requires elevated privileges.
+/// If the check can't run (non-FTDI device, no sysfs) it warns and
+/// passes; opening the port reports a bad path.
 #[cfg(target_os = "linux")]
 fn check_latency_timer(path: &str) -> Result<(), VocoderError> {
-    let dev_name = Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
-    let sysfs = format!("/sys/bus/usb-serial/devices/{dev_name}/latency_timer");
+    let sysfs = match latency_timer_path(path) {
+        Ok(sysfs) => sysfs,
+        Err(e) => {
+            warn!("{path}: cannot resolve device, skipping FTDI latency_timer check: {e}");
+            return Ok(());
+        }
+    };
     let content = match std::fs::read_to_string(&sysfs) {
         Ok(s) => s,
-        Err(_) => return Ok(()), // not an FTDI device or sysfs not available
+        Err(e) => {
+            warn!(
+                "{path}: cannot read {}, skipping FTDI latency_timer check \
+                 (expected for non-FTDI devices): {e}",
+                sysfs.display()
+            );
+            return Ok(());
+        }
     };
     let latency: u32 = content.trim().parse().map_err(|e| {
         // Refuse to silently pass: an unparseable latency_timer means
         // the sysfs file is wrong, not that the device is fast.
         VocoderError::Init(format!(
-            "{path}: cannot parse {sysfs} contents {:?}: {e}",
+            "{path}: cannot parse {} contents {:?}: {e}",
+            sysfs.display(),
             content.trim(),
         ))
     })?;
     if latency > REQUIRED_LATENCY_MS {
         return Err(VocoderError::Init(format!(
             "{path}: FTDI latency_timer is {latency}ms (need {REQUIRED_LATENCY_MS}ms). \
-             Fix with: echo {REQUIRED_LATENCY_MS} | sudo tee {sysfs}"
+             Fix with: echo {REQUIRED_LATENCY_MS} | sudo tee {}",
+            sysfs.display()
         )));
     }
     Ok(())
@@ -572,5 +604,23 @@ mod tests {
     fn reset_gets_ready() {
         let mut transport = SerialDvTransport::new(FakePort::new(&[], vec![build_ready()]));
         assert!(is_ready(&transport.send_recv(&build_reset()).unwrap()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn latency_timer_path_resolves_symlinks() {
+        let dir = std::env::temp_dir().join(format!("thumbdv-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let device = dir.join("ttyUSB7");
+        std::fs::write(&device, b"").unwrap();
+        let link = dir.join("usb-NWDR_ThumbDV-if00-port0");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&device, &link).unwrap();
+        let sysfs = latency_timer_path(link.to_str().unwrap()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            sysfs,
+            Path::new("/sys/bus/usb-serial/devices/ttyUSB7/latency_timer")
+        );
     }
 }
