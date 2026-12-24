@@ -8,10 +8,9 @@ Rebase-merge rewrites commit SHAs, so tag only after the merge.
 3. `cargo check -p asl-dmr-bridge` to update `Cargo.lock`.
 4. `git commit -m "release: NEW" Cargo.toml Cargo.lock`
 5. Optional local build:
-   `cargo build --release --workspace --features dynarmic,neural &&
+   `cargo build --release --workspace &&
    cargo deb -p asl-dmr-bridge --no-build`
-   (adds dynarmic, unlike the published deb, which CI builds with
-   default features)
+   (default features, matching the deb CI publishes)
 6. Push the branch and open a PR; rebase-merge it once checks pass.
 7. `git switch main && git pull --ff-only`, then tag the merged
    release commit and push only that tag:
