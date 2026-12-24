@@ -64,11 +64,12 @@ pub(crate) const MU_SILENCE: u8 = 128;
 pub(crate) const B0_SPECIAL_MIN: u16 = 120;
 pub(crate) const B0_ERASURE: RangeInclusive<u16> = B0_SPECIAL_MIN..=123;
 pub(crate) const B0_SILENCE: u16 = 124;
-// `voiced_flag` input for v8+ frame models.  Only speech targets
-// (b0 < B0_SPECIAL_MIN) reach synthesis, so this is the only value
-// fed.  TODO: confirm against nambe training whether the flag means
-// "not a special frame" (as here) or per-frame voicing; if the
-// latter, derive it from the target row instead.
+// `voiced_flag` input for v8+ frame models.  nambe training defines it
+// per target as `b0 < 120` (center frame not special;
+// nambe/training/decoder_dataset.py), so speech targets -- the only
+// ones that reach synthesis here -- always get 1.  In v8 the branch is
+// inert anyway: `voiced_embed` and its `voiced_proj` columns are
+// zero-initialized together (nambe/models/decoder.py) and never train.
 pub(crate) const SPEECH_VOICED_FLAG: i64 = 1;
 // Log frame+step split when total exceeds this threshold (one 8 kHz frame = 20 ms).
 const DECODE_SLOW_THRESHOLD_US: u128 = 20_000;
