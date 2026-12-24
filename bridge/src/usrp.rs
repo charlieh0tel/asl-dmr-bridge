@@ -27,10 +27,11 @@ use usrp_wire::PACKET_SIZE;
 use usrp_wire::RECV_SLACK;
 use usrp_wire::VOICE_FRAME_INTERVAL;
 
-use dsp::agc::Agc;
+use dsp::agc::AgcSummary;
+use dsp::chain::Chain;
+use dsp::chain::StageSummary;
 use dsp::levels::LevelAccumulator;
 use dsp::levels::fmt_dbfs;
-use dsp::limiter::Limiter;
 use pcm_utils::wav::WavRecorder;
 
 /// Receive USRP packets from the socket, strip the wire-only fields
@@ -46,25 +47,20 @@ use pcm_utils::wav::WavRecorder;
 /// peer in this bridge -- accepting voice from arbitrary senders
 /// would let a network neighbor inject audio onto the DMR side.
 ///
-/// `agc`, when `Some`, processes voice samples in place per frame
-/// (so the encoder sees the levelled PCM) and resets state on
-/// unkey so each new talker starts neutral.  A per-call summary
-/// is emitted as `call_agc dir=fm_to_dmr ...`.
+/// `chain` (the FM->DMR audio chain) processes keyed voice samples in
+/// place per frame, so the encoder sees the processed PCM, and resets
+/// on unkey so each new talker starts neutral.  Per-call stage
+/// summaries are emitted as `call_agc dir=fm_to_dmr ...` etc.
 ///
 /// `stats`, when `Some`, receives a `Drop` per frame lost to a full
 /// voice_task channel so the per-call `drops=` count includes them.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "rx_task is the bridge's USRP-in hub: socket + voice and stats channel ends + remote addr + byte_swap + agc + limiter + cancel; refactor when there's a clear grouping, not preemptively."
-)]
 pub(crate) async fn rx_task(
     socket: Arc<UdpSocket>,
     tx: mpsc::Sender<AudioFrame>,
     stats: Option<mpsc::Sender<StatsEvent>>,
     remote: SocketAddr,
     byte_swap: bool,
-    mut agc: Option<Agc>,
-    limiter: Option<Limiter>,
+    mut chain: Chain,
     cancel: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
     let mut buf = [0u8; PACKET_SIZE + RECV_SLACK];
@@ -73,7 +69,7 @@ pub(crate) async fn rx_task(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                finalize_fm_in_agc_call(agc.as_mut(), &mut had_voice_in_call);
+                finalize_fm_in_call(&mut chain, &mut had_voice_in_call);
                 return Ok(());
             }
             result = socket.recv_from(&mut buf) => {
@@ -95,20 +91,11 @@ pub(crate) async fn rx_task(
                             continue;
                         }
                         let mut samples = frame.audio;
-                        if let Some(agc_state) = agc.as_mut() {
-                            if frame.keyup {
-                                if let Some(buf) = samples.as_mut() {
-                                    agc_state.process(buf);
-                                    had_voice_in_call = true;
-                                }
-                            } else {
-                                finalize_fm_in_agc_call(Some(agc_state), &mut had_voice_in_call);
-                            }
-                        }
-                        if frame.keyup && let Some(buf) = samples.as_mut()
-                            && let Some(lim) = limiter.as_ref()
-                        {
-                            lim.process(buf);
+                        if !frame.keyup {
+                            finalize_fm_in_call(&mut chain, &mut had_voice_in_call);
+                        } else if let Some(buf) = samples.as_mut() {
+                            chain.process(buf);
+                            had_voice_in_call = true;
                         }
                         let is_voice = frame.keyup && samples.is_some();
                         let audio = AudioFrame {
@@ -126,7 +113,7 @@ pub(crate) async fn rx_task(
                                 r = tx.send(audio) => r.is_ok(),
                             };
                             if !sent {
-                                finalize_fm_in_agc_call(agc.as_mut(), &mut had_voice_in_call);
+                                finalize_fm_in_call(&mut chain, &mut had_voice_in_call);
                                 return Ok(());
                             }
                             continue;
@@ -147,7 +134,7 @@ pub(crate) async fn rx_task(
                                 }
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => {
-                                finalize_fm_in_agc_call(agc.as_mut(), &mut had_voice_in_call);
+                                finalize_fm_in_call(&mut chain, &mut had_voice_in_call);
                                 return Ok(());
                             }
                         }
@@ -170,15 +157,15 @@ pub(crate) async fn rx_task(
 /// `metadata_rx` carries out-of-band `MetaEvent`s emitted by the
 /// voice task; `Call` is JSON-encoded and `Clear` becomes `"{}"`,
 /// both sent as USRP TEXT (frame_type=2) packets at call boundaries.
-/// `agc`, when `Some`, processes voice samples in place per frame
-/// and resets state on unkey so each new talker starts neutral.
+/// `chain` (the DMR->FM audio chain) processes voice samples in place
+/// per frame and resets on unkey so each new talker starts neutral.
 ///
 /// Cancel does not stop the task directly: it keeps sending, unpaced,
 /// until `rx` closes (voice_task returned after queuing its unkey) or
 /// `drain_budget` elapses.
 #[expect(
     clippy::too_many_arguments,
-    reason = "tx_task is the bridge's USRP-out hub: socket + 2 channel ends + remote addr + tg + byte_swap + agc + record dir + drain budget + cancel; refactor when there's a clear grouping, not preemptively."
+    reason = "tx_task is the bridge's USRP-out hub: socket + 2 channel ends + remote addr + tg + byte_swap + audio chain + record dir + drain budget + cancel; refactor when there's a clear grouping, not preemptively."
 )]
 pub(crate) async fn tx_task(
     socket: Arc<UdpSocket>,
@@ -187,8 +174,7 @@ pub(crate) async fn tx_task(
     remote: SocketAddr,
     talkgroup: u32,
     byte_swap: bool,
-    mut agc: Option<Agc>,
-    limiter: Option<Limiter>,
+    mut chain: Chain,
     pcm_record_dir: Option<PathBuf>,
     drain_budget: Duration,
     cancel: tokio_util::sync::CancellationToken,
@@ -265,7 +251,7 @@ pub(crate) async fn tx_task(
                         &mut agc_out_recorder,
                         &mut current_dmr_stream_id,
                         &mut had_voice_in_call,
-                        agc.as_mut(),
+                        &mut chain,
                     );
                     return Ok(());
                 };
@@ -289,21 +275,14 @@ pub(crate) async fn tx_task(
                     next_voice_send = None;
                 }
 
-                // Reset AGC on unkey so each new call starts neutral.
-                // The per-call summary is drained later in
+                // Reset the chain on unkey so each new call starts
+                // neutral.  The per-call summary is drained later in
                 // finalize_agc_out_call (reset() leaves it intact).
                 let mut samples = audio.samples;
-                if let Some(agc_state) = agc.as_mut() {
-                    if !audio.keyup {
-                        agc_state.reset();
-                    } else if let Some(buf) = samples.as_mut() {
-                        agc_state.process(buf);
-                    }
-                }
-                if audio.keyup && let Some(buf) = samples.as_mut()
-                    && let Some(lim) = limiter.as_ref()
-                {
-                    lim.process(buf);
+                if !audio.keyup {
+                    chain.reset();
+                } else if let Some(buf) = samples.as_mut() {
+                    chain.process(buf);
                 }
 
                 // Per-call AGC-out diagnostics: open a WAV on the
@@ -334,7 +313,7 @@ pub(crate) async fn tx_task(
                         &mut agc_out_recorder,
                         &mut current_dmr_stream_id,
                         &mut had_voice_in_call,
-                        agc.as_mut(),
+                        &mut chain,
                     );
                 }
 
@@ -361,7 +340,7 @@ pub(crate) async fn tx_task(
                     &mut agc_out_recorder,
                     &mut current_dmr_stream_id,
                     &mut had_voice_in_call,
-                    agc.as_mut(),
+                    &mut chain,
                 );
                 return Ok(());
             }
@@ -369,16 +348,16 @@ pub(crate) async fn tx_task(
     }
 }
 
-/// Emit the per-call agc_out level + AGC behavior summaries and
-/// reset the in-flight recorder/accumulator state.  No-op when no
-/// voice was observed in the current call (both unkey paths and
-/// idle close-outs).
+/// Emit the per-call agc_out level + chain summaries and reset the
+/// in-flight recorder/accumulator state.  No-op when no voice was
+/// observed in the current call (both unkey paths and idle
+/// close-outs).
 fn finalize_agc_out_call(
     levels: &mut LevelAccumulator,
     recorder: &mut Option<WavRecorder>,
     dmr_stream_id: &mut Option<u32>,
     had_voice: &mut bool,
-    agc: Option<&mut Agc>,
+    chain: &mut Chain,
 ) {
     if !*had_voice {
         return;
@@ -392,44 +371,60 @@ fn finalize_agc_out_call(
         fmt_dbfs(rms),
         fmt_dbfs(voiced_rms),
     );
-    if let Some(agc) = agc {
-        emit_call_agc("dmr_to_fm", Some(sid), agc);
-    }
+    emit_call_chain("dmr_to_fm", Some(sid), chain);
     *levels = LevelAccumulator::default();
     *recorder = None;
     *dmr_stream_id = None;
     *had_voice = false;
 }
 
-/// Drain the FM->DMR AGC summary and emit `call_agc dir=fm_to_dmr ...`.
-/// No-op when no voice was observed in the current call.  Resets the
-/// AGC envelope so the next talker starts neutral.
-fn finalize_fm_in_agc_call(agc: Option<&mut Agc>, had_voice: &mut bool) {
+/// Emit the FM->DMR chain summaries and reset the chain so the next
+/// talker starts neutral.  No-op when no voice was observed in the
+/// current call.
+fn finalize_fm_in_call(chain: &mut Chain, had_voice: &mut bool) {
     if !*had_voice {
         return;
     }
-    if let Some(agc) = agc {
-        emit_call_agc("fm_to_dmr", None, agc);
-        agc.reset();
-    }
+    emit_call_chain("fm_to_dmr", None, chain);
+    chain.reset();
     *had_voice = false;
 }
 
-/// Drain a per-call `AgcSummary` and emit `call_agc dir=<dir> ...` at
-/// INFO.  `stream_id` is `Some` on directions where the bridge knows
-/// the DMR stream id (DMR->FM); `None` on FM->DMR ingress, where
-/// stream id is assigned later by the voice task.
-fn emit_call_agc(dir: &str, stream_id: Option<u32>, agc: &mut Agc) {
-    let s = agc.take_summary();
+/// Drain a chain's per-call summary and emit one INFO line per stage
+/// that keeps one, plus `call_clip` when the exit quantizer clamped.
+/// `stream_id` is `Some` on directions where the bridge knows the DMR
+/// stream id (DMR->FM); `None` on FM->DMR ingress, where stream id is
+/// assigned later by the voice task.
+fn emit_call_chain(dir: &str, stream_id: Option<u32>, chain: &mut Chain) {
+    let s = chain.take_summary();
+    if s.samples == 0 {
+        return;
+    }
+    let stream_id = match stream_id {
+        Some(sid) => format!(" stream_id={sid}"),
+        None => String::new(),
+    };
+    for stage in &s.stages {
+        match stage {
+            StageSummary::Agc(agc) => emit_call_agc(dir, &stream_id, agc),
+        }
+    }
+    if s.clipped_samples > 0 {
+        info!(
+            "call_clip dir={dir}{stream_id} clipped={}/{}",
+            s.clipped_samples, s.samples
+        );
+    }
+}
+
+/// Emit `call_agc dir=<dir> ...` for one call's `AgcSummary`.
+/// `stream_id` is the preformatted ` stream_id=N` suffix (or empty).
+fn emit_call_agc(dir: &str, stream_id: &str, s: &AgcSummary) {
     if s.samples == 0 {
         return;
     }
     let frozen_pct = (s.frozen_samples as f64 * 100.0) / s.samples as f64;
     let limited_pct = (s.limited_samples as f64 * 100.0) / s.samples as f64;
-    let stream_id = match stream_id {
-        Some(sid) => format!(" stream_id={sid}"),
-        None => String::new(),
-    };
     // gr_min reports the deepest gain reduction the limiter
     // applied during the call.  None -> limiter never engaged ->
     // log "0.0 dB" (no reduction).  clipped is samples where the
@@ -519,8 +514,7 @@ mod tests {
             Some(stats_tx),
             sender_addr,
             false,
-            None,
-            None,
+            Chain::new(Vec::new()),
             cancel.clone(),
         ));
 
@@ -578,8 +572,7 @@ mod tests {
             None,
             sender.local_addr().unwrap(),
             false,
-            None,
-            None,
+            Chain::new(Vec::new()),
             cancel.clone(),
         ));
 
@@ -656,8 +649,7 @@ mod tests {
                 peer.local_addr().unwrap(),
                 TALKGROUP,
                 false,
-                None,
-                None,
+                Chain::new(Vec::new()),
                 None,
                 RECV_TIMEOUT,
                 cancel,
@@ -793,8 +785,7 @@ mod tests {
             peer.local_addr().unwrap(),
             TALKGROUP,
             false,
-            None,
-            None,
+            Chain::new(Vec::new()),
             None,
             CODEC_BUDGET + crate::SHUTDOWN_DRAIN_MARGIN,
             cancel.clone(),

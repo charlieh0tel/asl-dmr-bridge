@@ -20,6 +20,9 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use crate::chain::PcmStage;
+use crate::chain::StageSummary;
+
 /// 8 kHz / 20 ms per USRP voice frame -- matches `usrp_wire`.  Local
 /// constant rather than an import to keep AGC math self-contained
 /// and make the time-constant arithmetic obvious in tests.
@@ -43,11 +46,6 @@ const LOOKAHEAD_SAMPLES: usize = 16;
 /// fire under correct operation; `clipped_samples` in the summary
 /// counts any time it does.
 const LIMITER_CEILING: f32 = 0.95;
-
-/// 2^15 -- divide i16 by this to map i16::MIN onto -1.0 exactly.
-/// Multiplying back relies on the `as i16` saturating cast for the
-/// +1.0 -> 32768 case (out of i16 range, saturates to 32767).
-const FULL_SCALE: f32 = 32768.0;
 
 /// Static configuration for one AGC instance.
 #[derive(Debug, Clone, Copy)]
@@ -174,30 +172,15 @@ impl Agc {
             summary: AgcSummary::default(),
         }
     }
+}
 
-    /// Clear envelope, gain, and the look-ahead pipeline.  Call at
-    /// call boundaries so the next talker starts from a neutral
-    /// state.  Does NOT clear the summary -- callers grab it via
-    /// `take_summary` first.
-    pub fn reset(&mut self) {
-        self.envelope = 0.0;
-        self.gain = 1.0;
-        self.lookahead_buf.clear();
-        self.lookahead_gr = 1.0;
-    }
-
-    /// Drain the per-call summary and clear it for the next call.
-    pub fn take_summary(&mut self) -> AgcSummary {
-        std::mem::take(&mut self.summary)
-    }
-
-    /// Apply AGC in place to one PCM frame.  Each i16 sample is
-    /// rescaled to `[-1, 1]`, fed through the envelope follower and
-    /// gain smoother, queued into the look-ahead buffer, and the
-    /// oldest queued sample is emitted with `gain * lookahead_gr`
-    /// applied.  Output is clamped to `[-1, 1]` as a safety belt
-    /// (the limiter math should keep it in range on its own) and
-    /// re-quantized to i16.
+impl PcmStage for Agc {
+    /// Apply AGC in place to one frame.  Each sample is fed through
+    /// the envelope follower and gain smoother, queued into the
+    /// look-ahead buffer, and the oldest queued sample is emitted
+    /// with `gain * lookahead_gr` applied.  Output is clamped to
+    /// `[-1, 1]` as a safety belt (the limiter math should keep it in
+    /// range on its own).
     ///
     /// Output is delayed by `LOOKAHEAD_SAMPLES` relative to input.
     /// The first `LOOKAHEAD_SAMPLES` slots after construction or
@@ -205,9 +188,9 @@ impl Agc {
     /// `LOOKAHEAD_SAMPLES` of input still in the buffer at
     /// `reset()` are dropped.  Both windows are 2 ms at 8 kHz --
     /// well below voice intelligibility thresholds.
-    pub fn process(&mut self, samples: &mut [i16]) {
+    fn process(&mut self, samples: &mut [f32]) {
         for s in samples.iter_mut() {
-            let x = f32::from(*s) / FULL_SCALE;
+            let x = *s;
             let abs_x = x.abs();
             self.summary.samples += 1;
             if abs_x > self.summary.peak_in {
@@ -280,7 +263,7 @@ impl Agc {
             // lookahead window.
             self.lookahead_buf.push_back(x);
             if self.lookahead_buf.len() <= LOOKAHEAD_SAMPLES {
-                *s = 0;
+                *s = 0.0;
                 continue;
             }
             let max_future = self
@@ -328,10 +311,21 @@ impl Agc {
             if abs_y > self.summary.peak_out {
                 self.summary.peak_out = abs_y;
             }
-            // i16 cast saturates at +/-32767; the clamp keeps `y`
-            // in [-1, 1] so the cast never saturates in practice.
-            *s = (y * FULL_SCALE) as i16;
+            *s = y;
         }
+    }
+
+    /// Clear envelope, gain, and the look-ahead pipeline so the next
+    /// talker starts from a neutral state.
+    fn reset(&mut self) {
+        self.envelope = 0.0;
+        self.gain = 1.0;
+        self.lookahead_buf.clear();
+        self.lookahead_gr = 1.0;
+    }
+
+    fn take_summary(&mut self) -> Option<StageSummary> {
+        Some(StageSummary::Agc(std::mem::take(&mut self.summary)))
     }
 }
 
@@ -356,6 +350,25 @@ fn alpha_for(tau: Duration) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::FULL_SCALE;
+
+    /// Run one i16 frame through `agc` (normalize, process, round).
+    fn process(agc: &mut Agc, buf: &mut [i16]) {
+        let mut frame: Vec<f32> = buf.iter().map(|&s| f32::from(s) / FULL_SCALE).collect();
+        PcmStage::process(agc, &mut frame);
+        for (s, y) in buf.iter_mut().zip(frame) {
+            *s = (y * FULL_SCALE)
+                .round()
+                .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        }
+    }
+
+    fn summary(agc: &mut Agc) -> AgcSummary {
+        let Some(StageSummary::Agc(s)) = agc.take_summary() else {
+            panic!("AGC must report an AGC summary");
+        };
+        s
+    }
 
     /// Run a constant amplitude through the AGC long enough for it to
     /// converge and return the final per-sample peak.
@@ -365,7 +378,7 @@ mod tests {
         let mut last_peak: u16 = 0;
         for _ in 0..frames {
             buf.fill(amp);
-            agc.process(&mut buf);
+            process(agc, &mut buf);
             last_peak = buf
                 .iter()
                 .copied()
@@ -412,7 +425,7 @@ mod tests {
         let mut agc = Agc::new(AgcParams::default_voice());
         let mut buf = [0i16; 160];
         for _ in 0..50 {
-            agc.process(&mut buf);
+            process(&mut agc, &mut buf);
         }
         assert!(buf.iter().all(|&s| s == 0));
     }
@@ -484,7 +497,7 @@ mod tests {
         let mut agc = Agc::new(AgcParams::default_voice());
         // 100 frames of -12 dBFS converges gain above 1.0.
         let _ = run_constant(&mut agc, -12.0, 100);
-        let s = agc.take_summary();
+        let s = summary(&mut agc);
         assert_eq!(s.samples, 100 * 160);
         assert_eq!(s.frozen_samples, 0); // -12 dBFS is well above gate
         let gmax = s.gain_max.unwrap();
@@ -497,7 +510,7 @@ mod tests {
         assert!(s.gr_min.is_none());
         assert_eq!(s.clipped_samples, 0);
         // take_summary clears for next call.
-        let s2 = agc.take_summary();
+        let s2 = summary(&mut agc);
         assert_eq!(s2.samples, 0);
         assert!(s2.gain_min.is_none());
     }
@@ -507,7 +520,7 @@ mod tests {
         let mut agc = Agc::new(AgcParams::default_voice());
         // -55 dBFS is below the -50 dBFS gate.
         let _ = run_constant(&mut agc, -55.0, 50);
-        let s = agc.take_summary();
+        let s = summary(&mut agc);
         assert_eq!(s.samples, 50 * 160);
         assert_eq!(s.frozen_samples, 50 * 160);
     }
@@ -522,7 +535,7 @@ mod tests {
         let mut buf = [i16::MAX; 160];
         for _ in 0..10 {
             buf.fill(i16::MAX);
-            agc.process(&mut buf);
+            process(&mut agc, &mut buf);
         }
         // After convergence, full-scale input is attenuated to
         // ~target (-6 dBFS).  Just sanity-check that the output is
@@ -545,14 +558,14 @@ mod tests {
         // full-scale spike in the middle.
         let mut frame = [(db_to_linear(-25.0) * FULL_SCALE) as i16; 160];
         frame[80] = (db_to_linear(-1.0) * FULL_SCALE) as i16;
-        agc.process(&mut frame);
+        process(&mut agc, &mut frame);
         let peak = frame.iter().copied().map(i16::unsigned_abs).max().unwrap();
         let peak_lin = f32::from(peak) / FULL_SCALE;
         assert!(
             peak_lin <= LIMITER_CEILING + 1e-3,
             "limiter let peak through: {peak_lin}"
         );
-        let s = agc.take_summary();
+        let s = summary(&mut agc);
         assert!(
             s.limited_samples > 0,
             "limiter never engaged on a transient that would clip"
@@ -576,7 +589,7 @@ mod tests {
         // gr_min stays None.
         let mut agc = Agc::new(AgcParams::default_voice());
         let _ = run_constant(&mut agc, -20.0, 200);
-        let s = agc.take_summary();
+        let s = summary(&mut agc);
         assert_eq!(
             s.limited_samples, 0,
             "limiter engaged on a signal that does not exceed ceiling"
@@ -592,10 +605,10 @@ mod tests {
         // from the prior call's lookahead buffer.
         let mut agc = Agc::new(AgcParams::default_voice());
         let mut loud = [i16::MAX; 160];
-        agc.process(&mut loud);
+        process(&mut agc, &mut loud);
         agc.reset();
         let mut silence = [0i16; 160];
-        agc.process(&mut silence);
+        process(&mut agc, &mut silence);
         assert!(
             silence.iter().all(|&s| s == 0),
             "reset failed: prior call leaked into next via lookahead buffer"
