@@ -858,16 +858,26 @@ mod tests {
         assert!(decoder.flush().expect("second flush").is_empty());
     }
 
-    /// Parity oracle for h128 weights (committed to models/; always runs).
-    #[test]
-    fn gru_step_matches_onnx_oracle_h128() {
+    /// Parity oracle for committed h128 weights (always runs).
+    fn committed_onnx_oracle(bundle: &str) {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let weights_dir = manifest.join("../models/decoder-h128-v6-weights");
+        let weights_dir = manifest.join("../models").join(bundle);
         let step_model = weights_dir.join("decoder_step.onnx");
         assert!(
-            run_onnx_oracle("h128", &step_model, &weights_dir),
-            "h128 oracle fixtures missing"
+            run_onnx_oracle(bundle, &step_model, &weights_dir),
+            "{bundle} oracle fixtures missing"
         );
+    }
+
+    #[test]
+    fn gru_step_matches_onnx_oracle_h128() {
+        committed_onnx_oracle("decoder-h128-v6-weights");
+    }
+
+    /// The shipped bundle.
+    #[test]
+    fn gru_step_matches_onnx_oracle_h128_v8() {
+        committed_onnx_oracle("decoder-h128-v8-weights");
     }
 
     /// Long-run oracle with constant silence cond from the frame model.
