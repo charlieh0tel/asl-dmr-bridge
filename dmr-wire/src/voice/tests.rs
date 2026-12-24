@@ -8,6 +8,7 @@ use super::outbound::DmrdOutReceiver;
 use super::outbound::Outbound;
 use super::ptt::PttMachine;
 use super::ptt::PttState;
+use super::ptt::STREAM_LOCK;
 use super::*;
 use crate::dmrd::PACKET_SIZE;
 use crate::frame::extract_ambe;
@@ -244,6 +245,15 @@ fn terminator_dmrd(stream_id: u32) -> Dmrd {
         stream_id,
         dmr_data: [0u8; DMR_DATA_SIZE],
     }
+}
+
+/// Back-date the active RX stream's last voice past `STREAM_LOCK`,
+/// so another stream may take over.
+fn silence_active_rx(m: &mut PttMachine) {
+    let PttState::Rx(rx) = &mut m.state else {
+        panic!("expected Rx");
+    };
+    rx.last_voice -= STREAM_LOCK;
 }
 
 fn voice_audio() -> AudioFrame {
@@ -488,6 +498,7 @@ async fn rx_stream_change_emits_new_metadata() {
     let (mut m, _audio_rx, _dmrd_out_rx, mut metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0x111)).await;
     let _first = expect_call(&mut metadata_rx);
+    silence_active_rx(&mut m);
     let mut second = voice_dmrd(0x222);
     second.src_id = SubscriberId::try_from(67890).unwrap();
     m.on_dmrd(&second).await;
@@ -507,6 +518,7 @@ async fn rx_stream_change_emits_unkey_for_prior_stream() {
         assert_eq!(f.dmr_stream_id, Some(0x111));
         assert!(f.keyup);
     }
+    silence_active_rx(&mut m);
     m.on_dmrd(&voice_dmrd(0x222)).await;
     let unkey = audio_rx
         .try_recv()
@@ -738,6 +750,7 @@ async fn rx_timeout_flushes_decoder_before_unkey() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rx_stream_change_flushes_decoder_before_unkey() {
     let (mut m, mut audio_rx) = rx_with_tail().await;
+    silence_active_rx(&mut m);
     m.on_dmrd(&voice_dmrd(0x32)).await;
     assert_tail_precedes_unkey(&mut audio_rx, 0x31);
 }
@@ -765,6 +778,7 @@ async fn rx_new_stream_header_ends_old_call_first() {
     m.on_dmrd(&header_dmrd(0x31)).await;
     m.on_dmrd(&voice_dmrd(0x31)).await;
     let _ = expect_call(&mut metadata_rx);
+    silence_active_rx(&mut m);
     m.on_dmrd(&header_dmrd(0x32)).await;
     assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x32));
     assert_tail_precedes_unkey(&mut audio_rx, 0x31);
@@ -1247,11 +1261,114 @@ async fn rx_voice_for_different_stream_switches_stream_id() {
     // state.  Covers the voice.rs `"RX stream change"` branch.
     let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0xAAA1)).await;
+    silence_active_rx(&mut m);
     m.on_dmrd(&voice_dmrd(0xAAA2)).await;
     let PttState::Rx(rx) = &m.state else {
         panic!("expected Rx, got something else");
     };
     assert_eq!(rx.stream_id, 0xAAA2);
+}
+
+/// Count CallStart events drained from `stats_rx`.
+fn count_call_starts(stats_rx: &mut mpsc::Receiver<StatsEvent>) -> usize {
+    std::iter::from_fn(|| stats_rx.try_recv().ok())
+        .filter(|e| matches!(e, StatsEvent::CallStart { .. }))
+        .count()
+}
+
+/// Machine with stats enabled; audio channel sized for `RX_BURSTS`.
+fn make_machine_with_stats() -> (
+    PttMachine,
+    mpsc::Receiver<AudioFrame>,
+    mpsc::Receiver<StatsEvent>,
+) {
+    let (audio_tx, audio_rx) = mpsc::channel(FRAMES_PER_BURST * RX_BURSTS * 2);
+    let (dmrd_out, _dmrd_out_rx) = outbound::channel(16);
+    let (metadata_tx, _metadata_rx) = mpsc::channel(64);
+    let (stats_tx, stats_rx) = mpsc::channel(256);
+    let m = PttMachine::new(
+        test_voice_config(),
+        PttDiagnostics::default(),
+        PttPolicy::default(),
+        Codec::joint(StubVocoder),
+        audio_tx,
+        dmrd_out,
+        metadata_tx,
+        Some(stats_tx),
+        None,
+        CancellationToken::new(),
+    );
+    (m, audio_rx, stats_rx)
+}
+
+/// Voice bursts per stream in the interleave tests.
+const RX_BURSTS: usize = 6;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rx_interleaved_streams_do_not_thrash() {
+    // Two live streams interleaved burst by burst: the first one
+    // holds the call; the other is ignored, with no unkey.
+    let (mut m, mut audio_rx, mut stats_rx) = make_machine_with_stats();
+    for seq in 0..u8::try_from(RX_BURSTS).unwrap() {
+        m.on_dmrd(&Dmrd {
+            seq,
+            ..voice_dmrd(0x51)
+        })
+        .await;
+        m.on_dmrd(&Dmrd {
+            seq,
+            ..voice_dmrd(0x52)
+        })
+        .await;
+    }
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x51));
+    assert_eq!(count_call_starts(&mut stats_rx), 1);
+    let frames: Vec<_> = std::iter::from_fn(|| audio_rx.try_recv().ok()).collect();
+    assert_eq!(frames.len(), FRAMES_PER_BURST * RX_BURSTS);
+    assert!(
+        frames
+            .iter()
+            .all(|f| f.keyup && f.dmr_stream_id == Some(0x51))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rx_other_stream_takes_over_after_silence() {
+    let (mut m, _audio_rx, mut stats_rx) = make_machine_with_stats();
+    m.on_dmrd(&voice_dmrd(0x51)).await;
+    m.on_dmrd(&voice_dmrd(0x52)).await;
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x51));
+    silence_active_rx(&mut m);
+    m.on_dmrd(&voice_dmrd(0x52)).await;
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x52));
+    assert_eq!(count_call_starts(&mut stats_rx), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rx_late_voice_after_terminator_ignored() {
+    // Voice reordered behind its terminator must not re-key FM,
+    // in RxHang or after it expires.
+    let (mut m, mut audio_rx, mut stats_rx) = make_machine_with_stats();
+    m.on_dmrd(&header_dmrd(0x61)).await;
+    m.on_dmrd(&terminator_dmrd(0x61)).await;
+    let _ = std::iter::from_fn(|| audio_rx.try_recv().ok()).count();
+    m.on_dmrd(&voice_dmrd(0x61)).await;
+    assert!(matches!(m.state, PttState::RxHang(_)));
+    m.on_timeout().await;
+    m.on_dmrd(&voice_dmrd(0x61)).await;
+    assert!(matches!(m.state, PttState::Idle));
+    assert!(audio_rx.try_recv().is_err());
+    assert_eq!(count_call_starts(&mut stats_rx), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rx_new_stream_after_terminator_starts_call() {
+    let (mut m, _audio_rx, mut stats_rx) = make_machine_with_stats();
+    m.on_dmrd(&header_dmrd(0x61)).await;
+    m.on_dmrd(&terminator_dmrd(0x61)).await;
+    m.on_dmrd(&voice_dmrd(0x62)).await;
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x62));
+    assert_eq!(count_call_starts(&mut stats_rx), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

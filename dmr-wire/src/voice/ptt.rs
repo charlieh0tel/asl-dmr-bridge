@@ -81,11 +81,28 @@ const GAP_BOUNDARY_PACKETS: u8 = 3;
 /// a late frame plays late and the shortfall is never made up.
 const TRANSCODE_BUDGET: Duration = Duration::from_millis(20);
 
+/// Bursts in a DMR voice superframe.
+const SUPERFRAME_BURSTS: u32 = 6;
+
+/// While the active RX stream has been heard within this window,
+/// packets from any other stream are ignored rather than taking over
+/// the call.  Interleaved streams (contention, the late tail of an
+/// old stream) would otherwise unkey and restart FM every burst.  One
+/// superframe of silence: longer than normal jitter, short enough
+/// that a call whose terminator was lost yields quickly.
+pub(super) const STREAM_LOCK: Duration = BURST_INTERVAL.saturating_mul(SUPERFRAME_BURSTS);
+
+/// How long packets of an RX stream that ended normally (terminator
+/// or takeover) are dropped, so voice reordered behind its terminator
+/// cannot re-key FM as a phantom call.
+const ENDED_STREAM_HOLDOFF: Duration = Duration::from_secs(2);
+
 /// An inbound DMR call being decoded to FM.
 pub(crate) struct RxCall {
     pub(crate) stream_id: u32,
-    /// When the last voice burst arrived; drives `stream_timeout`.
-    last_voice: Instant,
+    /// When the last voice burst arrived (call start until the
+    /// first); drives `stream_timeout` and `STREAM_LOCK`.
+    pub(super) last_voice: Instant,
     /// Last DMRD `seq` on a voice frame for this stream.  `None` until
     /// the first voice frame; thereafter, `Some(s)` so the next frame
     /// detects gaps via `pkt.seq.wrapping_sub(s + 1)`.  Wrapping deltas
@@ -134,6 +151,23 @@ pub(crate) struct TxTail {
     /// When the next packet is due.
     pub(crate) next_send: Instant,
     reason: TerminationReason,
+}
+
+/// An RX stream that ended normally; its late packets are dropped
+/// until `until`.
+struct EndedRxStream {
+    stream_id: u32,
+    until: Instant,
+}
+
+/// Where `route_rx_stream` sends an inbound header or voice burst.
+enum RxRoute {
+    /// Belongs to the active RX call.
+    Active,
+    /// No active RX call (any left was ended): start one.
+    Start,
+    /// Another stream holds the call, or the stream already ended.
+    Ignore,
 }
 
 pub(crate) enum PttState {
@@ -230,6 +264,9 @@ pub(crate) struct PttMachine {
     /// `PttState` variant) so inbound DMR RX still proceeds as from
     /// Idle during lockout without an RX call silently clearing it.
     pub(crate) tx_lockout: Option<Instant>,
+    /// Last RX stream that ended normally, while its holdoff lasts.
+    /// Orthogonal to `state` so it survives RxHang -> Idle.
+    ended_rx: Option<EndedRxStream>,
     diag: super::diagnostics::CallDiagnostics,
     /// FM->DMR pre-encode filter; resets at TX call start.
     pre_encode_filter: Option<BiquadCascade<3>>,
@@ -280,6 +317,7 @@ impl PttMachine {
             cancel,
             state: PttState::Idle,
             tx_lockout: None,
+            ended_rx: None,
             diag,
             pre_encode_filter,
         }
@@ -496,6 +534,14 @@ impl PttMachine {
     /// closes per-call diagnostics, then unkeys FM.  The caller sets
     /// the next state.
     async fn end_rx_call(&mut self, rx: RxCall, reason: TerminationReason) {
+        // Not after a stream timeout: that stream was silent, and if
+        // it resumes it is live again, not a reordered straggler.
+        if reason == TerminationReason::Normal {
+            self.ended_rx = Some(EndedRxStream {
+                stream_id: rx.stream_id,
+                until: Instant::now() + ENDED_STREAM_HOLDOFF,
+            });
+        }
         self.emit_clear_metadata();
         self.stats.call_end(CallDirection::DmrToFm, reason);
         self.flush_decoder_tail(rx.stream_id).await;
@@ -523,22 +569,41 @@ impl PttMachine {
         });
     }
 
-    /// If in Rx on a stream other than `pkt`'s, end that call so the
-    /// new stream starts clean.  Returns `true` if still in Rx on
-    /// `pkt`'s stream.
-    async fn end_rx_on_stream_change(&mut self, pkt: &Dmrd) -> bool {
+    /// Route an inbound header or voice burst by stream.  Drops late
+    /// packets of a recently ended stream and, while the active
+    /// stream is live (`STREAM_LOCK`), packets of any other.  Past
+    /// that, a different stream takes over: the active call ends so
+    /// the new one starts clean.
+    async fn route_rx_stream(&mut self, pkt: &Dmrd) -> RxRoute {
+        let now = Instant::now();
+        if self
+            .ended_rx
+            .as_ref()
+            .is_some_and(|e| e.stream_id == pkt.stream_id && now < e.until)
+        {
+            debug!(stream_id = pkt.stream_id, "RX ignoring ended stream");
+            return RxRoute::Ignore;
+        }
         let PttState::Rx(rx) = &self.state else {
-            return false;
+            return RxRoute::Start;
         };
         if rx.stream_id == pkt.stream_id {
-            return true;
+            return RxRoute::Active;
+        }
+        if now < rx.last_voice + STREAM_LOCK {
+            debug!(
+                active = rx.stream_id,
+                other = pkt.stream_id,
+                "RX ignoring other stream"
+            );
+            return RxRoute::Ignore;
         }
         info!(old = rx.stream_id, new = pkt.stream_id, "RX stream change");
         let PttState::Rx(rx) = self.take_state() else {
             unreachable!("just matched Rx");
         };
         self.end_rx_call(rx, TerminationReason::Normal).await;
-        false
+        RxRoute::Start
     }
 
     /// Hook fired at every PTT-up boundary -- both TX (new TxCall)
@@ -872,9 +937,9 @@ impl PttMachine {
                 // BM (and most DMR masters) sends 3 redundant voice
                 // headers per call for FEC; suppress the duplicates so
                 // the log + metadata emission fire once per stream.
-                if self.end_rx_on_stream_change(pkt).await {
+                let RxRoute::Start = self.route_rx_stream(pkt).await else {
                     return;
-                }
+                };
                 info!(
                     stream_id = pkt.stream_id,
                     src_id = pkt.src_id.as_u32(),
@@ -904,10 +969,15 @@ impl PttMachine {
                 // after ending a different stream) start one
                 // implicitly.  Tx already excluded above.
                 let mut seq_gap: u8 = 0;
-                if !self.end_rx_on_stream_change(pkt).await {
-                    debug!(stream_id = pkt.stream_id, "RX implicit start");
-                    self.start_rx_call(pkt, Some(pkt.seq));
-                } else if let PttState::Rx(rx) = &mut self.state {
+                match self.route_rx_stream(pkt).await {
+                    RxRoute::Ignore => return,
+                    RxRoute::Start => {
+                        debug!(stream_id = pkt.stream_id, "RX implicit start");
+                        self.start_rx_call(pkt, Some(pkt.seq));
+                    }
+                    RxRoute::Active => {}
+                }
+                if let PttState::Rx(rx) = &mut self.state {
                     if let Some(last) = rx.last_seq {
                         // Wrapping delta to expected (last+1).  0 = in
                         // order; 1..128 = gap; >=128 = reorder/dup, no

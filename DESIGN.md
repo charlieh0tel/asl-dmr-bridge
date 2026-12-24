@@ -388,6 +388,15 @@ TxTail block RX.
   stream change on a header or voice burst, shutdown) goes through
   `end_rx_call`: metadata Clear, call-end stats, decoder tail, unkey,
   in that order, before any new call starts.
+- Stream lock: while in Rx, headers and voice from another stream are
+  ignored until the active stream has been silent for `STREAM_LOCK`
+  (one superframe, 360 ms); then the new stream takes over.  Stops
+  interleaved streams (contention, an old stream's late tail) from
+  unkeying and restarting FM every burst.  A stream that ended
+  normally (terminator or takeover) has its late packets dropped for
+  `ENDED_STREAM_HOLDOFF` (2 s), in any state, so voice reordered
+  behind a terminator cannot start a phantom call.  Not after a
+  stream timeout: a resumed stream is live.
 - Seq gap past `GAP_BOUNDARY_PACKETS` within a stream: play out the
   decoder tail (no unkey; same stream), then reset the decoder.
 - Ignored in Tx.
