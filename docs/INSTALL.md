@@ -44,28 +44,32 @@ a usage error, exit 2, e.g. `SERIAL` unset).  After fixing the cause,
 `systemctl restart` the unit.
 
 Three ONNX encoder models ship under `/usr/share/asl-dmr-bridge/models/`:
-the default `encoder-aug52-2026-05-15.onnx` (±12 dB gain augmentation),
-`encoder-aug50-2026-05-06.onnx` for rollback, and `encoder-dmr50-2026-05-04.onnx`.
+`encoder-aug66-ss-e020-2026-07-07.onnx` (the one `config.example.toml`
+uses), plus the older `encoder-aug63-prior-2026-06-30.onnx` and
+`encoder-aug58-linear-scratch-2026-06-14.onnx` for rollback.
 Switching is a config-edit + restart.
 
-Two neural decoder weight bundles also ship (for `decoder_backend = "neural"`):
-`decoder-h128-v6-weights/` (current default) and `decoder-h128-v5-weights/`
-(rollback).  Each directory contains `decoder_frame.onnx`, the GRU weight
-`.bin` files, and `meta.json`.
+Three neural decoder weight bundles also ship (for `decoder_backend =
+"neural"`, the default): `decoder-h128-v8-weights/` (the one
+`config.example.toml` uses), plus `decoder-h128-v6-weights/` and
+`decoder-h128-v5-weights/` for rollback.  Each directory contains
+`decoder_frame.onnx`, `decoder_step.onnx`, the GRU weight `.bin` files,
+and `meta.json`.
 
-To enable the neural decoder, set `decoder_backend = "neural"` under
-`[vocoder.neural]` and add a `[vocoder.neural.decoder]` section:
+With `backend = "neural"`, the neural decoder needs a
+`[vocoder.neural.decoder]` section:
 
 ```toml
 [vocoder.neural.decoder]
 step = "native_gru"
-split_dir = "/usr/share/asl-dmr-bridge/models/decoder-h128-v6-weights"
-weights_dir = "/usr/share/asl-dmr-bridge/models/decoder-h128-v6-weights"
+split_dir = "/usr/share/asl-dmr-bridge/models/decoder-h128-v8-weights"
+weights_dir = "/usr/share/asl-dmr-bridge/models/decoder-h128-v8-weights"
 ```
 
 The `step = "native_gru"` kernel (default) runs the GRU in native Rust and
-is the recommended path on aarch64.  Rollback: change both paths to
-`decoder-h128-v5-weights`.
+is the recommended path on aarch64.  It needs no W+X memory, so it runs
+under the shipped unit as-is.  Rollback: change both paths to an older
+bundle.
 
 ## dynarmic backend: source build + W+X drop-in required
 
