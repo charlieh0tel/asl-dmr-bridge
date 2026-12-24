@@ -2,6 +2,7 @@
 
 pub mod agc;
 pub mod biquad;
+pub mod chain;
 mod db;
 pub mod levels;
 pub mod limiter;

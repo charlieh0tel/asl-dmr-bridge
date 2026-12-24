@@ -21,15 +21,15 @@ impl dB {
     }
 
     /// Scale a slice of i16 PCM samples by this gain, in-place.
-    /// Saturating; unity is a no-op.
+    /// Rounds to nearest and saturates; unity is a no-op.
     pub fn apply(self, samples: &mut [i16]) {
         let g = self.linear();
         if g == 1.0 {
             return;
         }
         for s in samples.iter_mut() {
-            let v = (*s as f32) * g;
-            *s = v.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            let v = (f32::from(*s) * g).round();
+            *s = v.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
         }
     }
 }

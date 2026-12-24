@@ -1,5 +1,4 @@
-/// 2^15 -- same convention as agc.rs.
-const FULL_SCALE: f32 = 32768.0;
+use crate::chain::PcmStage;
 
 /// Per-frame brick-wall peak limiter.
 ///
@@ -18,31 +17,38 @@ impl Limiter {
             ceiling: 10f32.powf(ceiling_dbfs / 20.0),
         }
     }
+}
 
-    pub fn process(&self, samples: &mut [i16]) {
-        let peak = samples
-            .iter()
-            .map(|&s| (s as f32 / FULL_SCALE).abs())
-            .fold(0.0f32, f32::max);
+impl PcmStage for Limiter {
+    fn process(&mut self, samples: &mut [f32]) {
+        let peak = samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
         if peak > self.ceiling {
             let scale = self.ceiling / peak;
             for s in samples.iter_mut() {
-                *s = ((*s as f32) * scale) as i16;
+                *s *= scale;
             }
         }
     }
+
+    fn reset(&mut self) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::Chain;
+    use crate::chain::FULL_SCALE;
+
+    fn process(lim: Limiter, buf: &mut [i16]) {
+        Chain::new(vec![Box::new(lim)]).process(buf);
+    }
 
     #[test]
     fn below_ceiling_is_no_op() {
         let lim = Limiter::new(-3.0);
         let orig = [1000i16, -1000, 2000, -2000];
         let mut buf = orig;
-        lim.process(&mut buf);
+        process(lim, &mut buf);
         assert_eq!(buf, orig);
     }
 
@@ -50,7 +56,7 @@ mod tests {
     fn silence_is_no_op() {
         let lim = Limiter::new(-1.0);
         let mut buf = [0i16; 160];
-        lim.process(&mut buf);
+        process(lim, &mut buf);
         assert!(buf.iter().all(|&s| s == 0));
     }
 
@@ -62,7 +68,7 @@ mod tests {
         // -3 dBFS signal > -6 dBFS ceiling.
         let amp = (FULL_SCALE * 10f32.powf(-3.0 / 20.0)) as i16;
         let mut buf = [amp; 160];
-        lim.process(&mut buf);
+        process(lim, &mut buf);
         let peak = buf
             .iter()
             .map(|&s| (s as f32 / FULL_SCALE).abs())

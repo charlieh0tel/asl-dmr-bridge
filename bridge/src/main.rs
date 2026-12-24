@@ -1,3 +1,4 @@
+mod audio;
 mod brandmeister_provision;
 mod cli;
 mod config;
@@ -57,9 +58,6 @@ use crate::config::VocoderBackend;
 use crate::network::brandmeister::Brandmeister;
 use dmr_events::CallsignLookup;
 use dmr_subscriber::Subscribers;
-use dsp::agc::Agc;
-use dsp::agc::AgcParams;
-use dsp::limiter::Limiter;
 
 /// sysexits.h `EX_CONFIG`: config-file load/validation error.  The
 /// systemd unit lists it in `RestartPreventExitStatus=`.
@@ -335,45 +333,6 @@ fn spawn_signal_handler(cancel: CancellationToken) {
     });
 }
 
-/// Build an `Agc` for one direction from its config block, or return
-/// `None` when disabled.  Logs the chosen state once at startup so
-/// the operator sees both directions in the boot log.
-fn build_direction_limiter(cfg: &config::LimiterConfig, direction: &str) -> Option<Limiter> {
-    if cfg.enabled {
-        info!(
-            ceiling_dbfs = cfg.ceiling_dbfs,
-            "limiter enabled ({direction})"
-        );
-        Some(Limiter::new(cfg.ceiling_dbfs))
-    } else {
-        info!("limiter disabled ({direction})");
-        None
-    }
-}
-
-fn build_direction_agc(cfg: &config::AgcConfig, direction: &str) -> Option<Agc> {
-    if cfg.enabled {
-        info!(
-            target_dbfs = cfg.target_dbfs,
-            attack = ?cfg.attack,
-            release = ?cfg.release,
-            max_gain_db = cfg.max_gain_db,
-            noise_gate_dbfs = cfg.noise_gate_dbfs,
-            "AGC enabled ({direction})",
-        );
-        Some(Agc::new(AgcParams {
-            target_dbfs: cfg.target_dbfs,
-            attack: cfg.attack,
-            release: cfg.release,
-            max_gain_db: cfg.max_gain_db,
-            noise_gate_dbfs: cfg.noise_gate_dbfs,
-        }))
-    } else {
-        info!("AGC disabled ({direction})");
-        None
-    }
-}
-
 /// Exit status for a fatal error: `EX_CONFIG` for config errors (a
 /// restart can't fix them), `EX_FAILURE` otherwise.
 fn exit_status(error: &anyhow::Error) -> u8 {
@@ -461,10 +420,16 @@ async fn async_main() -> anyhow::Result<()> {
         () = brandmeister_provision::provision(&config) => {}
     }
 
-    let dmr_to_fm_agc = build_direction_agc(&config.agc.dmr_to_fm, "DMR -> FM");
-    let fm_to_dmr_agc = build_direction_agc(&config.agc.fm_to_dmr, "FM -> DMR");
-    let dmr_to_fm_limiter = build_direction_limiter(&config.limiter.dmr_to_fm, "DMR -> FM");
-    let fm_to_dmr_limiter = build_direction_limiter(&config.limiter.fm_to_dmr, "FM -> DMR");
+    let dmr_to_fm_chain = audio::build_direction_chain(
+        &config.agc.dmr_to_fm,
+        &config.limiter.dmr_to_fm,
+        "DMR -> FM",
+    );
+    let fm_to_dmr_chain = audio::build_direction_chain(
+        &config.agc.fm_to_dmr,
+        &config.limiter.fm_to_dmr,
+        "FM -> DMR",
+    );
 
     // Optional callsign-lookup wired into voice_task: enriches USRP
     // TEXT call metadata with `call`/`name` fields when an inbound
@@ -728,8 +693,7 @@ async fn async_main() -> anyhow::Result<()> {
             Some(stats_tx_for_rx),
             remote_addr,
             byte_swap,
-            fm_to_dmr_agc,
-            fm_to_dmr_limiter,
+            fm_to_dmr_chain,
             cancel.clone(),
         ),
     );
@@ -742,8 +706,7 @@ async fn async_main() -> anyhow::Result<()> {
             remote_addr,
             config.dmr.talkgroup.as_u32(),
             byte_swap,
-            dmr_to_fm_agc,
-            dmr_to_fm_limiter,
+            dmr_to_fm_chain,
             config.diagnostics.pcm_record_dir.clone(),
             SHUTDOWN_DRAIN,
             cancel.clone(),
