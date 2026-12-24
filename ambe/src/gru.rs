@@ -43,6 +43,7 @@ use crate::neural::ContextWindow;
 use crate::neural::SILENCE_PCM;
 use crate::neural::Window;
 use crate::neural::frame_to_vq;
+use crate::neural::received_row;
 use crate::neural::window_tensor;
 use dmr_types::AmbeFrame;
 use dmr_types::PCM_SAMPLES;
@@ -522,10 +523,10 @@ impl NativeGruDecoder {
 
 impl Decoder for NativeGruDecoder {
     fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
-        match self
-            .window
-            .push(frame_to_vq(ambe.unwrap_or(&SILENCE_FRAME)))
-        {
+        match self.window.push(
+            ambe.and_then(received_row)
+                .unwrap_or_else(|| frame_to_vq(&SILENCE_FRAME)),
+        ) {
             Some(window) => self.run_frame(&window),
             None => Ok(SILENCE_PCM),
         }

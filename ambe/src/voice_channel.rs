@@ -21,6 +21,9 @@
 //!
 //! Total source bits: 12 + 12 + 11 + 14 = 49.
 //!
+//! Decode corrects C0 and C1 (up to 3 bit errors each) and flags
+//! frames with too many errors as erasures (`ChannelDecoded`).
+//!
 //! References: AMBE-3000R Users Manual, ETSI TS 102 361-1 section 9.1,
 //! mbelib's `ambe3600x2450.c` (independent C implementation,
 //! cross-checked at every step).
@@ -70,27 +73,93 @@ const RZ: [u8; 36] = [
     14, 3, 13, 2, 12, 1, 11, 0,
 ];
 
+/// Golay(23,12) data bits per codeword.
+const GOLAY_DATA_BITS: usize = 12;
+/// Golay(23,12) parity bits per codeword (= syndrome width).
+const GOLAY_PARITY_BITS: usize = 11;
+/// Golay(23,12) codeword length.
+const GOLAY_23_BITS: usize = GOLAY_DATA_BITS + GOLAY_PARITY_BITS;
+/// Errors Golay(23,12) / (24,12) always corrects; (24,12) also
+/// detects (but cannot correct) one more.
+const GOLAY_CORRECTABLE: u32 = 3;
+
+/// Most C0 + C1 bit errors a frame may carry and still be used.
+/// More means the Golay decode likely landed on the wrong codeword,
+/// so the frame is an erasure.  mbelib's threshold
+/// (`mbe_processAmbe2450Dataf`: `errs2 > 3` repeats the last frame).
+const MAX_FRAME_ERRORS: u32 = 3;
+
+/// Golay(23,12) syndrome: `word` (23 bits) modulo the generator.
+/// Zero for a valid codeword.
+fn golay_23_12_syndrome(word: u32) -> u32 {
+    debug_assert!(word < (1 << GOLAY_23_BITS), "word must fit in 23 bits");
+    let mut remainder = word;
+    for i in (GOLAY_PARITY_BITS..GOLAY_23_BITS).rev() {
+        if remainder & (1 << i) != 0 {
+            remainder ^= GOLAY_23_12_GEN << (i - GOLAY_PARITY_BITS);
+        }
+    }
+    remainder
+}
+
+/// Golay(23,12) syndrome -> error pattern of weight <= 3.  The code
+/// is perfect: the 2048 patterns of weight 0..=3 map one-to-one onto
+/// the 2048 syndromes.
+static GOLAY_23_12_ERRORS: std::sync::LazyLock<Box<[u32]>> = std::sync::LazyLock::new(|| {
+    // Syndrome 0 -> no error is the zero-initialized entry.
+    let mut table = vec![0u32; 1 << GOLAY_PARITY_BITS].into_boxed_slice();
+    let mut insert = |pattern: u32| table[golay_23_12_syndrome(pattern) as usize] = pattern;
+    for a in 0..GOLAY_23_BITS {
+        let one = 1 << a;
+        insert(one);
+        for b in a + 1..GOLAY_23_BITS {
+            let two = one | (1 << b);
+            insert(two);
+            for c in b + 1..GOLAY_23_BITS {
+                insert(two | (1 << c));
+            }
+        }
+    }
+    table
+});
+
 /// Systematic Golay(23,12) encode: 12 data bits -> 23-bit codeword
 /// with data in bits 22..11 (MSB-aligned) and parity in bits 10..0.
 /// Generator polynomial `0xC75` (x^11 + x^10 + x^6 + x^5 + x^4 + x^2
 /// + 1), the standard P25 / DMR variant.
 pub(crate) fn golay_23_12_encode(data: u16) -> u32 {
-    debug_assert!(data < (1 << 12), "data must fit in 12 bits");
-    let mut remainder = (data as u32) << 11;
-    for i in (11..=22).rev() {
-        if remainder & (1 << i) != 0 {
-            remainder ^= GOLAY_23_12_GEN << (i - 11);
-        }
-    }
-    ((data as u32) << 11) | (remainder & 0x7FF)
+    debug_assert!(data < (1 << GOLAY_DATA_BITS), "data must fit in 12 bits");
+    let shifted = u32::from(data) << GOLAY_PARITY_BITS;
+    shifted | golay_23_12_syndrome(shifted)
 }
 
-/// Extended Golay(24,12) encode: Golay(23,12) plus an overall-parity
-/// bit (XOR of all 23 codeword bits) appended in bit 23.
+/// Golay(23,12) decode: correct up to 3 bit errors in a 23-bit word.
+/// Returns the 12 data bits and the number of bits corrected.  Never
+/// fails (the code is perfect); 4+ errors silently miscorrect.
+fn golay_23_12_decode(word: u32) -> (u16, u32) {
+    let error = GOLAY_23_12_ERRORS[golay_23_12_syndrome(word) as usize];
+    let data = (word ^ error) >> GOLAY_PARITY_BITS;
+    (data as u16, error.count_ones())
+}
+
+/// Extended Golay(24,12) encode: Golay(23,12) in bits 23..1 plus an
+/// overall even-parity bit in bit 0.
 pub(crate) fn golay_24_12_encode(data: u16) -> u32 {
     let cw23 = golay_23_12_encode(data);
     let parity = cw23.count_ones() & 1;
     (cw23 << 1) | parity
+}
+
+/// Extended Golay(24,12) decode: correct up to 3 bit errors, detect 4.
+/// Returns the 12 data bits and the number of bits corrected, or
+/// `None` when the word is uncorrectable.
+fn golay_24_12_decode(word: u32) -> Option<(u16, u32)> {
+    let (data, corrected) = golay_23_12_decode(word >> 1);
+    // The corrected codeword's overall parity must match bit 0; a
+    // mismatch is one more error (in bit 0, or uncorrectable).
+    let parity_error = (golay_23_12_encode(data).count_ones() & 1) ^ (word & 1);
+    let errors = corrected + parity_error;
+    (errors <= GOLAY_CORRECTABLE).then_some((data, errors))
 }
 
 /// Generate `n` PN bits from a 12-bit seed.  Seed is the 12 row-0
@@ -134,13 +203,13 @@ fn interleave(fr: &[[u8; 24]; 4]) -> [u8; CODED_BYTES] {
     out
 }
 
-/// Read the 12 row-0 source bits from cols 23..12 packed MSB-first.
-fn row0_seed(fr: &[[u8; 24]; 4]) -> u16 {
-    let mut seed = 0u16;
-    for col in (12..=23).rev() {
-        seed = (seed << 1) | u16::from(fr[0][col]);
-    }
-    seed
+/// Read the low `width` cols of a source-matrix row as a word,
+/// col `width - 1` in the MSB.
+fn row_word(row: &[u8; 24], width: usize) -> u32 {
+    row[..width]
+        .iter()
+        .rev()
+        .fold(0, |word, &bit| (word << 1) | u32::from(bit))
 }
 
 /// Pack `bits` (each 0 or 1) MSB-first into the high bits of a 7-byte
@@ -189,46 +258,99 @@ pub fn permute_chip_to_mbelib(chip_packed: &[u8; RAW_BYTES]) -> [u8; RAW_BYTES] 
     pack_msb_first(&mbelib_bits)
 }
 
+/// Row widths of the source matrix: C0 = Golay(24,12), C1 =
+/// whitened Golay(23,12), C2 / C3 unprotected.
+const C0_BITS: usize = 24;
+const C1_BITS: usize = 23;
+const C2_BITS: usize = 11;
+const C3_BITS: usize = 14;
+
+/// `channel_decode_checked` result: the Golay-corrected source bits
+/// plus the FEC verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelDecoded {
+    /// 49 source bits in chip order, MSB-packed; best effort (C0 as
+    /// received) when C0 is uncorrectable.
+    raw: [u8; RAW_BYTES],
+    /// Bit errors corrected in C0 + C1.
+    errors: u32,
+    /// C0 had more errors than Golay(24,12) can correct.
+    c0_uncorrectable: bool,
+}
+
+impl ChannelDecoded {
+    #[must_use]
+    pub fn raw(&self) -> [u8; RAW_BYTES] {
+        self.raw
+    }
+
+    /// Bit errors corrected in C0 + C1.
+    #[must_use]
+    pub fn errors(&self) -> u32 {
+        self.errors
+    }
+
+    /// The frame is too damaged to trust: C0 uncorrectable or more
+    /// than `MAX_FRAME_ERRORS` errors corrected.  Treat like a lost
+    /// frame.
+    #[must_use]
+    pub fn is_erasure(&self) -> bool {
+        self.c0_uncorrectable || self.errors > MAX_FRAME_ERRORS
+    }
+}
+
 /// Decode 9 channel-coded bytes into 49 raw codec bits, packed
 /// MSB-first into 7 bytes in the chip's natural rate-34 output order
 /// (the order an AMBE-3000R produces when configured for raw 2450
-/// bps speech-only mode).  No error correction: data bits are read
-/// from the systematic positions only.
-pub fn channel_decode(coded: &[u8; CODED_BYTES]) -> [u8; RAW_BYTES] {
+/// bps speech-only mode), with Golay error correction per mbelib's
+/// `mbe_processAmbe3600x2450Framef`: correct C0 with Golay(24,12),
+/// seed the PN sequence from the corrected C0 data, dewhiten C1 and
+/// correct it with Golay(23,12); C2 and C3 are unprotected.
+pub fn channel_decode_checked(coded: &[u8; CODED_BYTES]) -> ChannelDecoded {
     let fr = deinterleave(coded);
-    // Only 12 PN bits are consumed (row 1 dewhitening, pr[0..12]).
-    let pr = pn_sequence(row0_seed(&fr), 12);
+
+    let c0_word = row_word(&fr[0], C0_BITS);
+    let (c0, c0_errors, c0_uncorrectable) = match golay_24_12_decode(c0_word) {
+        Some((data, errors)) => (data, errors, false),
+        None => ((c0_word >> (C0_BITS - GOLAY_DATA_BITS)) as u16, 0, true),
+    };
+
+    // Whitening covers the full C1 codeword; pr[0] pairs with col 22.
+    let pn = pn_sequence(c0, C1_BITS)
+        .iter()
+        .fold(0u32, |word, &bit| (word << 1) | u32::from(bit));
+    let (c1, c1_errors) = golay_23_12_decode(row_word(&fr[1], C1_BITS) ^ pn);
 
     // mbelib-order bits, in the order ambe_d[0..48] uses internally.
+    let fields = [
+        (u32::from(c0), GOLAY_DATA_BITS),
+        (u32::from(c1), GOLAY_DATA_BITS),
+        (row_word(&fr[2], C2_BITS), C2_BITS),
+        (row_word(&fr[3], C3_BITS), C3_BITS),
+    ];
     let mut mbelib_bits = [0u8; RAW_BITS];
     let mut idx = 0;
-
-    // Row 0 source bits: cols 23..12.
-    for col in (12..=23).rev() {
-        mbelib_bits[idx] = fr[0][col];
-        idx += 1;
-    }
-    // Row 1 source bits: cols 22..11, dewhitened with pr[0..12].
-    for (i, col) in (11..=22).rev().enumerate() {
-        mbelib_bits[idx] = fr[1][col] ^ u8::from(pr[i]);
-        idx += 1;
-    }
-    // Row 2 source bits: cols 10..0.
-    for col in (0..=10).rev() {
-        mbelib_bits[idx] = fr[2][col];
-        idx += 1;
-    }
-    // Row 3 source bits: cols 13..0.
-    for col in (0..=13).rev() {
-        mbelib_bits[idx] = fr[3][col];
-        idx += 1;
+    for (value, width) in fields {
+        for bit in (0..width).rev() {
+            mbelib_bits[idx] = ((value >> bit) & 1) as u8;
+            idx += 1;
+        }
     }
 
     let mut chip_bits = [0u8; RAW_BITS];
     for (i, &b) in mbelib_bits.iter().enumerate() {
         chip_bits[MBELIB_TO_CHIP[i]] = b;
     }
-    pack_msb_first(&chip_bits)
+    ChannelDecoded {
+        raw: pack_msb_first(&chip_bits),
+        errors: c0_errors + c1_errors,
+        c0_uncorrectable,
+    }
+}
+
+/// `channel_decode_checked` without the FEC verdict.
+pub fn channel_decode(coded: &[u8; CODED_BYTES]) -> [u8; RAW_BYTES] {
+    channel_decode_checked(coded).raw
 }
 
 /// Recover the 49 source bits in mbelib bit order, MSB-packed into
@@ -349,7 +471,103 @@ mod tests {
         }
     }
 
+    /// Flip `bits` (row, col) of the source matrix inside `coded`.
+    fn flip(coded: &[u8; CODED_BYTES], bits: &[(usize, usize)]) -> [u8; CODED_BYTES] {
+        let mut fr = deinterleave(coded);
+        for &(row, col) in bits {
+            fr[row][col] ^= 1;
+        }
+        interleave(&fr)
+    }
+
+    /// Arbitrary 49 raw bits with byte 6's unused low bits cleared.
+    fn masked(raw: [u8; RAW_BYTES]) -> [u8; RAW_BYTES] {
+        let mut masked = raw;
+        masked[6] &= 0x80;
+        masked
+    }
+
+    #[test]
+    fn golay_23_12_table_covers_every_syndrome() {
+        // Perfect code: every syndrome but 0 has a nonzero pattern.
+        assert!(GOLAY_23_12_ERRORS[1..].iter().all(|&e| e != 0));
+        assert!(GOLAY_23_12_ERRORS.iter().all(|&e| e.count_ones() <= 3));
+    }
+
+    #[test]
+    fn golay_24_12_detects_four_errors() {
+        let cw = golay_24_12_encode(0xA5C);
+        assert_eq!(golay_24_12_decode(cw), Some((0xA5C, 0)));
+        assert_eq!(golay_24_12_decode(cw ^ 0b1_0000_0001_0001_0001), None);
+        assert_eq!(golay_24_12_decode(cw ^ 0b1111), None);
+    }
+
+    #[test]
+    fn four_c0_errors_are_an_erasure() {
+        let raw = masked([0x5A; RAW_BYTES]);
+        let coded = flip(&channel_encode(&raw), &[(0, 23), (0, 17), (0, 9), (0, 0)]);
+        assert!(channel_decode_checked(&coded).is_erasure());
+    }
+
+    #[test]
+    fn errors_over_threshold_are_an_erasure() {
+        // 2 + 2 errors: each row corrects, but the total is over
+        // MAX_FRAME_ERRORS.
+        let raw = masked([0xC3; RAW_BYTES]);
+        let coded = flip(&channel_encode(&raw), &[(0, 23), (0, 1), (1, 22), (1, 0)]);
+        let decoded = channel_decode_checked(&coded);
+        assert_eq!(decoded.raw(), raw);
+        assert_eq!(decoded.errors(), 4);
+        assert!(decoded.is_erasure());
+    }
+
     proptest! {
+        #[test]
+        fn golay_23_12_corrects_up_to_three(
+            data in 0u16..(1 << GOLAY_DATA_BITS),
+            positions in proptest::collection::btree_set(0..GOLAY_23_BITS, 0..=3),
+        ) {
+            let error: u32 = positions.iter().map(|&p| 1 << p).sum();
+            let decoded = golay_23_12_decode(golay_23_12_encode(data) ^ error);
+            prop_assert_eq!(decoded, (data, error.count_ones()));
+        }
+
+        #[test]
+        fn golay_24_12_corrects_up_to_three(
+            data in 0u16..(1 << GOLAY_DATA_BITS),
+            positions in proptest::collection::btree_set(0..C0_BITS, 0..=3),
+        ) {
+            let error: u32 = positions.iter().map(|&p| 1 << p).sum();
+            let decoded = golay_24_12_decode(golay_24_12_encode(data) ^ error);
+            prop_assert_eq!(decoded, Some((data, error.count_ones())));
+        }
+
+        #[test]
+        fn c0_errors_corrected(
+            raw in any::<[u8; RAW_BYTES]>(),
+            cols in proptest::collection::btree_set(0..C0_BITS, 1..=3),
+        ) {
+            let raw = masked(raw);
+            let bits: Vec<_> = cols.iter().map(|&c| (0, c)).collect();
+            let decoded = channel_decode_checked(&flip(&channel_encode(&raw), &bits));
+            prop_assert_eq!(decoded.raw(), raw);
+            prop_assert_eq!(decoded.errors() as usize, bits.len());
+            prop_assert!(!decoded.is_erasure());
+        }
+
+        #[test]
+        fn c1_errors_corrected(
+            raw in any::<[u8; RAW_BYTES]>(),
+            cols in proptest::collection::btree_set(0..C1_BITS, 1..=3),
+        ) {
+            let raw = masked(raw);
+            let bits: Vec<_> = cols.iter().map(|&c| (1, c)).collect();
+            let decoded = channel_decode_checked(&flip(&channel_encode(&raw), &bits));
+            prop_assert_eq!(decoded.raw(), raw);
+            prop_assert_eq!(decoded.errors() as usize, bits.len());
+            prop_assert!(!decoded.is_erasure());
+        }
+
         #[test]
         fn channel_encode_decode_round_trip(raw in any::<[u8; RAW_BYTES]>()) {
             // pack_msb_first packs bit i into byte i/8 at position
@@ -358,9 +576,9 @@ mod tests {
             // compares like-with-like.
             let mut masked = raw;
             masked[6] &= 0x80;
-            let coded = channel_encode(&masked);
-            let decoded = channel_decode(&coded);
-            prop_assert_eq!(decoded, masked);
+            let decoded = channel_decode_checked(&channel_encode(&masked));
+            prop_assert_eq!(decoded.raw(), masked);
+            prop_assert_eq!(decoded.errors(), 0);
         }
 
         #[test]

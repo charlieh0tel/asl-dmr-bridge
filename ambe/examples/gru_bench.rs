@@ -25,8 +25,9 @@ fn main() -> anyhow::Result<()> {
     let mut decoder = ambe::open_native_gru_decoder(&frame_model, &args.weights_dir, 0.7)
         .context("open native GRU decoder")?;
 
-    // All-zero AmbeFrame: b0=0 < B0_SPECIAL_MIN, so the full GRU step loop runs.
-    let dummy_frame: dmr_types::AmbeFrame = [0u8; dmr_types::AMBE_FRAME_SIZE];
+    // All-zero source bits, channel-coded so FEC accepts the frame:
+    // b0=0 is speech, so the full GRU step loop runs.
+    let dummy_frame = ambe::voice_channel::channel_encode(&[0; ambe::voice_channel::RAW_BYTES]);
 
     for _ in 0..args.frames {
         decoder.decode(Some(&dummy_frame)).context("decode")?;

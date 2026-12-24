@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use ambe::voice_channel::CODED_BYTES;
 use ambe::voice_channel::RAW_BYTES;
-use ambe::voice_channel::channel_decode;
+use ambe::voice_channel::channel_decode_checked;
 use ambe::voice_channel::channel_encode;
 
 const FIXTURES_REL: &str = "tests/fixtures/channel_coding";
@@ -89,7 +89,13 @@ fn channel_decode_matches_chip_raw_bits() {
             coded_frame.copy_from_slice(&coded[i * CODED_BYTES..(i + 1) * CODED_BYTES]);
             let mut expected = [0u8; RAW_BYTES];
             expected.copy_from_slice(&raw[i * RAW_BYTES..(i + 1) * RAW_BYTES]);
-            let decoded = channel_decode(&coded_frame);
+            let checked = channel_decode_checked(&coded_frame);
+            assert_eq!(
+                checked.errors(),
+                0,
+                "{name} frame {i}: chip frame has bit errors"
+            );
+            let decoded = checked.raw();
             if decoded != expected {
                 total_mismatches += 1;
                 if total_mismatches <= 5 {
