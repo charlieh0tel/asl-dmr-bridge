@@ -41,7 +41,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use ambe::NeuralEncoder;
+use ambe::NeuralVqEncoder;
 use clap::Parser;
 use dmr_types::PCM_SAMPLES;
 use serde::Deserialize;
@@ -151,7 +151,7 @@ fn run(args: &Args) -> Result<bool, String> {
             continue;
         }
 
-        let mut enc = NeuralEncoder::open(&args.model)
+        let mut enc = NeuralVqEncoder::open(&args.model)
             .map_err(|e| format!("open model {}: {e}", args.model.display()))?;
         let mut rust_vq: Vec<Option<[u16; 9]>> = Vec::with_capacity(utt.n_pcm_frames);
         for f in 0..utt.n_pcm_frames {

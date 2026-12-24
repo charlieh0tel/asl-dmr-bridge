@@ -14,7 +14,7 @@
 //!   (RESET -> RATEP -> optional GAIN).
 //! - `--backend dynarmic` / `--backend neural`: in-process software
 //!   vocoder.  ambeserver fabricates the chip's responses for control
-//!   packets and runs encode/decode through `ambe::Vocoder`.  Refuses
+//!   packets and runs encode/decode through `ambe::Codec`.  Refuses
 //!   any non-DMR RATEP and poisons the session until the next RESET.
 //!
 //! Single-threaded sync loop.

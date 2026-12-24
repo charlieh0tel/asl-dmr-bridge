@@ -23,7 +23,7 @@ ambeserver --backend neural   --model-path path/to/model.onnx
 - **dynarmic**: in-process software vocoder.  ambeserver fabricates
   the chip's responses for control packets (`RESET` -> `READY`,
   `RATEP` -> short ack, `GAIN` -> short ack, `PRODID` -> `"AMBE3000R
-  / dynarmic"`) and runs encode/decode through `ambe::Vocoder`.
+  / dynarmic"`) and runs encode/decode through `ambe::Codec`.
 
 - **neural**: same wrapper, but the encoder is the ONNX model
   selected by `--model-path`.  Decode delegates to dynarmic

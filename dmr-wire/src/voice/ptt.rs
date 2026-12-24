@@ -1,6 +1,6 @@
 //! Voice PTT state machine.
 //!
-//! Owns mutable call state, the shared vocoder, the outbound channels,
+//! Owns mutable call state, the shared codec, the outbound channels,
 //! and the cancellation token.  The outer `voice_task` select loop
 //! dispatches events (`on_dmrd`, `on_audio`, `on_timeout`,
 //! `on_shutdown`) to methods here; each method fully owns its state
@@ -13,7 +13,7 @@ use std::time::Duration;
 use dsp::biquad::BiquadCascade;
 use dsp::biquad::pre_encode_voice_8khz;
 
-use ambe::Vocoder;
+use ambe::Codec;
 use ambe::VocoderError;
 use dmr_events::CallDirection;
 use dmr_events::CallMetadata;
@@ -67,7 +67,7 @@ use super::outbound::DmrdOutSender;
 
 /// `std::sync::Mutex` (not tokio's async Mutex): the lock is held only
 /// inside `block_in_place`, never across an `.await` point.
-type SharedVocoder = Mutex<Box<dyn Vocoder>>;
+type SharedVocoder = Mutex<Codec>;
 
 /// Beyond this gap, frame-repeat compensation costs more wire
 /// RTT than the burst budget allows and sounds broken past
@@ -210,7 +210,7 @@ impl PttMachine {
         config: VoiceConfig,
         diagnostics: PttDiagnostics,
         policy: PttPolicy,
-        vocoder: Box<dyn Vocoder>,
+        vocoder: Codec,
         audio_tx: mpsc::Sender<AudioFrame>,
         dmrd_out: DmrdOutSender,
         metadata_tx: mpsc::Sender<MetaEvent>,

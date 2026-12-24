@@ -54,13 +54,14 @@ fn make_profile(profile: &Network) -> Box<dyn network::NetworkProfile> {
     }
 }
 
-/// Open a non-neural vocoder half (encoder or decoder) for the neural backend.
-/// `Neural` is never passed here -- the caller handles that path.
+/// Open the non-neural backend behind one half (encoder or decoder) of
+/// the neural backend; the caller keeps the half it needs.  `Neural`
+/// is never passed here -- the caller handles that path.
 #[cfg(feature = "neural")]
 async fn make_neural_half(
     half: config::NeuralHalf,
     config: &config::VocoderConfig,
-) -> anyhow::Result<Box<dyn ambe::Vocoder>> {
+) -> anyhow::Result<ambe::Codec> {
     match half {
         config::NeuralHalf::Neural => unreachable!("neural half handled by caller"),
         config::NeuralHalf::Dynarmic => {
@@ -75,7 +76,7 @@ async fn make_neural_half(
                 let tdc = config.thumbdv.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("[vocoder.neural] decoder = thumbdv requires [vocoder.thumbdv]")
                 })?;
-                return Ok(ambe::open_thumbdv(&tdc.serial_port, tdc.serial_baud)?);
+                Ok(ambe::open_thumbdv(&tdc.serial_port, tdc.serial_baud)?)
             }
             #[cfg(not(feature = "thumbdv"))]
             anyhow::bail!("thumbdv requires the 'thumbdv' feature")
@@ -93,7 +94,7 @@ async fn make_neural_half(
     }
 }
 
-async fn make_vocoder(config: &config::VocoderConfig) -> anyhow::Result<Box<dyn ambe::Vocoder>> {
+async fn make_vocoder(config: &config::VocoderConfig) -> anyhow::Result<ambe::Codec> {
     match config.backend {
         #[cfg(feature = "thumbdv")]
         VocoderBackend::ThumbDV => {
@@ -121,7 +122,7 @@ async fn make_vocoder(config: &config::VocoderConfig) -> anyhow::Result<Box<dyn 
                 .neural
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("neural backend requires [vocoder.neural]"))?;
-            let decoder: Box<dyn ambe::Vocoder> = match nc.decoder_backend {
+            let decoder: Box<dyn ambe::Decoder> = match nc.decoder_backend {
                 config::NeuralHalf::Neural => {
                     let dc = nc.decoder.as_ref().ok_or_else(|| {
                         anyhow::anyhow!(
@@ -148,9 +149,9 @@ async fn make_vocoder(config: &config::VocoderConfig) -> anyhow::Result<Box<dyn 
                         }
                     }
                 }
-                half => make_neural_half(half, config).await?,
+                half => make_neural_half(half, config).await?.into_decoder(),
             };
-            match nc.encoder_backend {
+            let encoder = match nc.encoder_backend {
                 config::NeuralHalf::Neural => {
                     let path = nc.encoder_model_path.as_deref().ok_or_else(|| {
                         anyhow::anyhow!(
@@ -158,13 +159,11 @@ async fn make_vocoder(config: &config::VocoderConfig) -> anyhow::Result<Box<dyn 
                              when encoder_backend = \"neural\""
                         )
                     })?;
-                    Ok(ambe::open_neural_with_decoder(path, decoder)?)
+                    ambe::open_neural_encoder(path)?
                 }
-                half => {
-                    let encoder = make_neural_half(half, config).await?;
-                    Ok(ambe::open_split_vocoder(encoder, decoder))
-                }
-            }
+                half => make_neural_half(half, config).await?.into_encoder(),
+            };
+            Ok(ambe::Codec::split(encoder, decoder))
         }
         #[cfg(not(feature = "neural"))]
         VocoderBackend::Neural => {

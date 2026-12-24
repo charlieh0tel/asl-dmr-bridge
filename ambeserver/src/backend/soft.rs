@@ -1,10 +1,10 @@
 //! In-process software vocoder.  Parses each packet, fabricates the
 //! chip's responses for control packets, and runs encode/decode
-//! through `ambe::Vocoder`.  Refuses any non-DMR RATEP and poisons
+//! through `ambe::Codec`.  Refuses any non-DMR RATEP and poisons
 //! the session until the next RESET so a misconfigured client can't
 //! keep feeding data the vocoder would mis-decode.
 
-use ambe::Vocoder;
+use ambe::Codec;
 use anyhow::Result;
 use dsp::dB;
 use dv3000_wire::CONTROL_GAIN;
@@ -31,7 +31,7 @@ const ACK_OK: u8 = 0x00;
 const ACK_REJECT: u8 = 0x01;
 
 pub(crate) struct SoftBackend {
-    vocoder: Box<dyn Vocoder>,
+    vocoder: Codec,
     /// NUL-terminated product string returned for PRODID queries
     /// (`"AMBE3000R / dynarmic\0"` or `/ neural`).  Truthful so
     /// hexdump-debugging operators can tell what they're talking
@@ -48,7 +48,7 @@ pub(crate) struct SoftBackend {
 }
 
 impl SoftBackend {
-    pub(crate) fn new(vocoder: Box<dyn Vocoder>, backend_label: &str) -> Self {
+    pub(crate) fn new(vocoder: Codec, backend_label: &str) -> Self {
         let mut prodid = Vec::with_capacity(32);
         prodid.extend_from_slice(b"AMBE3000R / ");
         prodid.extend_from_slice(backend_label.as_bytes());
@@ -148,6 +148,8 @@ impl Backend for SoftBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ambe::Decoder;
+    use ambe::Encoder;
     use ambe::VocoderError;
     use dmr_types::AmbeFrame;
     use dmr_types::PcmFrame;
@@ -165,21 +167,25 @@ mod tests {
     /// Returns deterministic frames so the round-trip tests can
     /// assert without depending on a real codec.
     struct FakeVocoder;
-    impl Vocoder for FakeVocoder {
+    impl Encoder for FakeVocoder {
         fn encode(&mut self, _pcm: &PcmFrame) -> Result<AmbeFrame, VocoderError> {
             Ok([0xAB; 9])
         }
+        fn set_gain(&mut self, _: dB) -> Result<(), VocoderError> {
+            Ok(())
+        }
+    }
+    impl Decoder for FakeVocoder {
         fn decode(&mut self, _ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
             Ok([1234i16; 160])
         }
-        fn reset(&mut self) {}
-        fn set_gain(&mut self, _: dB, _: dB) -> Result<(), VocoderError> {
+        fn set_gain(&mut self, _: dB) -> Result<(), VocoderError> {
             Ok(())
         }
     }
 
     fn fresh() -> SoftBackend {
-        SoftBackend::new(Box::new(FakeVocoder), "fake")
+        SoftBackend::new(Codec::joint(FakeVocoder), "fake")
     }
 
     fn parse_response(bytes: &[u8]) -> Packet {

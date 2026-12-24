@@ -17,7 +17,6 @@
 //!   fc2_weight    [256, FC] dual-FC layer 2 weight (output always 256)
 //!   fc2_bias      [256]
 
-use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Instant;
 
@@ -36,8 +35,15 @@ use tract_onnx::prelude::TypedRunnableModel;
 use tract_onnx::prelude::tract_ndarray;
 use tract_onnx::prelude::tvec;
 
-use crate::Vocoder;
+use crate::Decoder;
+use crate::DecoderTimingUs;
+use crate::SILENCE_FRAME;
 use crate::VocoderError;
+use crate::neural::ContextWindow;
+use crate::neural::SILENCE_PCM;
+use crate::neural::Window;
+use crate::neural::frame_to_vq;
+use crate::neural::window_tensor;
 use dmr_types::AmbeFrame;
 use dmr_types::PCM_SAMPLES;
 use dmr_types::PcmFrame;
@@ -50,7 +56,7 @@ pub(crate) const COND_DIM: usize = 128;
 pub(crate) const MU_SILENCE: u8 = 128;
 // AMBE+2 b0 values >= 120 are special frames (erasure 120-123, silence 124,
 // tone 125-127).  All bypass the GRU and output PCM silence.
-pub(crate) const B0_SPECIAL_MIN: i64 = 120;
+pub(crate) const B0_SPECIAL_MIN: u16 = 120;
 // Log frame+step split when total exceeds this threshold (one 8 kHz frame = 20 ms).
 const DECODE_SLOW_THRESHOLD_US: u128 = 20_000;
 
@@ -332,12 +338,11 @@ pub(crate) fn ulaw_decode(mu: u8) -> i16 {
 }
 
 /// Neural decoder using the tract frame-conditioning model and a native
-/// Rust GRU step kernel.  Drop-in replacement for `NeuralDecoderVocoder`
+/// Rust GRU step kernel.  Drop-in replacement for `NeuralDecoder`
 /// on architectures where ONNX runtime is unavailable or slow.
 ///
-/// Context window: same 5-frame symmetric window with 2-frame lookahead
-/// as `NeuralDecoderVocoder`.  First 2 `decode` calls return silence
-/// while the buffer fills.
+/// Same `ContextWindow` as `NeuralDecoder`: first 2 `decode` calls
+/// return silence while it fills; `flush` drains the rest.
 pub(crate) struct NativeGruDecoder {
     /// Tract frame model: [1,5,9] i64 → [1,128] f32.  Called once/frame.
     /// v8+: also accepts voiced_flag [1] i64 as a second input.
@@ -349,8 +354,7 @@ pub(crate) struct NativeGruDecoder {
     step_ns: u64,
     /// Frames timed.
     frames_timed: u64,
-    pending: VecDeque<[i64; 9]>,
-    history: VecDeque<[i64; 9]>,
+    window: ContextWindow,
     prev_mu: u8,
     h: Box<[f32]>,
     scratch: GruWorkspace,
@@ -433,8 +437,7 @@ impl NativeGruDecoder {
             frame_ns: 0,
             step_ns: 0,
             frames_timed: 0,
-            pending: VecDeque::new(),
-            history: VecDeque::new(),
+            window: ContextWindow::default(),
             prev_mu: MU_SILENCE,
             h: vec![0.0; hidden].into_boxed_slice(),
             out_db: dsp::dB::UNITY,
@@ -444,7 +447,7 @@ impl NativeGruDecoder {
         })
     }
 
-    fn run_frame(&mut self, window: &[[i64; 9]; 5]) -> Result<PcmFrame, VocoderError> {
+    fn run_frame(&mut self, window: &Window) -> Result<PcmFrame, VocoderError> {
         // Special frames (b0 >= 120): erasure, silence, tone.  Bypass the GRU
         // and return silence; h is preserved so the model recovers on speech.
         if window[2][0] >= B0_SPECIAL_MIN {
@@ -453,9 +456,7 @@ impl NativeGruDecoder {
         }
 
         // Frame model: [1,5,9] (+ optional voiced_flag [1]) → cond [1,128]
-        let bits_tensor =
-            tract_ndarray::Array3::from_shape_fn((1usize, 5, 9), |(_, i, j)| window[i][j])
-                .into_tensor();
+        let bits_tensor = window_tensor(window);
 
         let t_frame = Instant::now();
         let frame_out = if self.requires_voiced_flag {
@@ -517,65 +518,49 @@ impl NativeGruDecoder {
         self.out_db.apply(&mut out);
         Ok(out)
     }
-
-    pub(crate) fn timing_us(&self) -> (u64, u64, u64) {
-        let f = self.frames_timed.max(1);
-        (
-            self.frame_ns / f / 1000,
-            self.step_ns / f / 1000,
-            self.frames_timed,
-        )
-    }
 }
 
-impl Vocoder for NativeGruDecoder {
-    fn encode(&mut self, _pcm: &PcmFrame) -> Result<AmbeFrame, VocoderError> {
-        Err(VocoderError::Unsupported(
-            "NativeGruDecoder does not support encode",
-        ))
+impl Decoder for NativeGruDecoder {
+    fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
+        match self
+            .window
+            .push(frame_to_vq(ambe.unwrap_or(&SILENCE_FRAME)))
+        {
+            Some(window) => self.run_frame(&window),
+            None => Ok(SILENCE_PCM),
+        }
     }
 
-    fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
-        let vq = match ambe {
-            Some(frame) => crate::neural::frame_to_vq(frame),
-            None => crate::neural::frame_to_vq(&crate::SILENCE_FRAME),
-        };
-        self.pending.push_back(vq);
-        if self.pending.len() < 3 {
-            return Ok([0i16; PCM_SAMPLES]);
-        }
-        let target = self.pending[0];
-        let past_m2 = self.history.front().copied().unwrap_or(target);
-        let past_m1 = self.history.back().copied().unwrap_or(target);
-        let future_1 = self.pending[1];
-        let future_2 = self.pending[2];
-        let window = [past_m2, past_m1, target, future_1, future_2];
-        let pcm = self.run_frame(&window)?;
-        self.history
-            .push_back(self.pending.pop_front().expect("pending non-empty"));
-        if self.history.len() > 2 {
-            self.history.pop_front();
-        }
-        Ok(pcm)
+    fn flush(&mut self) -> Result<Vec<PcmFrame>, VocoderError> {
+        let windows = self.window.drain();
+        windows.iter().map(|w| self.run_frame(w)).collect()
     }
 
     fn reset(&mut self) {
-        self.pending.clear();
-        self.history.clear();
+        self.window.clear();
         self.prev_mu = MU_SILENCE;
         self.h.fill(0.0);
     }
 
     fn warm_cache(&mut self) {
         // b0=0 < B0_SPECIAL_MIN; run_frame executes the full step loop.
-        let dummy = [0i64; 9];
-        let _ = self.run_frame(&[dummy; 5]);
+        let _ = self.run_frame(&Window::default());
         self.reset();
     }
 
-    fn set_gain(&mut self, _in_db: dsp::dB, out_db: dsp::dB) -> Result<(), VocoderError> {
+    fn set_gain(&mut self, out_db: dsp::dB) -> Result<(), VocoderError> {
         self.out_db = out_db;
         Ok(())
+    }
+
+    fn timing(&self) -> Option<DecoderTimingUs> {
+        let f = self.frames_timed.max(1);
+        Some(DecoderTimingUs {
+            frames: self.frames_timed,
+            frame_model_us: self.frame_ns / f / 1000,
+            step_model_us: self.step_ns / f / 1000,
+            step_stride: 1,
+        })
     }
 }
 
@@ -838,6 +823,23 @@ mod tests {
             &nambe.join("decoder-d4-split/decoder_step.onnx"),
             &nambe.join("decoder-d4-weights"),
         );
+    }
+
+    /// Decoder output lags input by the 2-frame lookahead; `flush`
+    /// returns exactly the 2 frames still pending, then nothing.
+    #[test]
+    fn flush_returns_pending_lookahead_frames() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = manifest.join("../models/decoder-h128-v6-weights");
+        let mut decoder =
+            NativeGruDecoder::open(&dir.join("decoder_frame.onnx"), &dir, 0.0).expect("open");
+        let decoded: Vec<PcmFrame> = crate::test_vectors::TEST_FRAMES[..5]
+            .iter()
+            .map(|f| decoder.decode(Some(f)).expect("decode"))
+            .collect();
+        assert!(decoded[..2].iter().all(|p| *p == SILENCE_PCM));
+        assert_eq!(decoder.flush().expect("flush").len(), 2);
+        assert!(decoder.flush().expect("second flush").is_empty());
     }
 
     /// Parity oracle for h128 weights (committed to models/; always runs).

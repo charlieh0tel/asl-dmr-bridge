@@ -1,15 +1,16 @@
 //! Dynarmic-emulated MD380 firmware vocoder backend.  Wraps the
 //! `dynarmic-sys` FFI in a process-global mutex (the dynarmic JIT
 //! holds a single emulator instance that is not thread-safe) and
-//! exposes a `Vocoder` impl.
+//! implements `Encoder` + `Decoder`.
 
 use std::f64::consts::TAU;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::OnceLock;
 
+use crate::Decoder;
+use crate::Encoder;
 use crate::SILENCE_FRAME;
-use crate::Vocoder;
 use crate::VocoderError;
 use dmr_types::AMBE_FRAME_SIZE;
 use dmr_types::AmbeFrame;
@@ -125,7 +126,7 @@ impl DynarmicVocoder {
     }
 }
 
-impl Vocoder for DynarmicVocoder {
+impl Encoder for DynarmicVocoder {
     fn encode(&mut self, pcm: &PcmFrame) -> Result<AmbeFrame, VocoderError> {
         let mut scaled = *pcm;
         self.in_db.apply(&mut scaled);
@@ -135,6 +136,20 @@ impl Vocoder for DynarmicVocoder {
         Ok(ambe)
     }
 
+    fn warm_cache(&mut self) {
+        drop(lock());
+    }
+
+    // reset: default no-op.  Recreating the JIT per PTT causes
+    // fastmem SIGSEGV; the codec converges within frames.
+
+    fn set_gain(&mut self, in_db: dsp::dB) -> Result<(), VocoderError> {
+        self.in_db = in_db;
+        Ok(())
+    }
+}
+
+impl Decoder for DynarmicVocoder {
     fn decode(&mut self, frame: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
         // Erasure: feed the channel-coded frame-repeat sentinel; the
         // emulated firmware emits its predictor's frame-repeat (the
@@ -152,12 +167,7 @@ impl Vocoder for DynarmicVocoder {
         drop(lock());
     }
 
-    fn reset(&mut self) {
-        // No-op: recreating the JIT per PTT causes fastmem SIGSEGV; codec converges within frames.
-    }
-
-    fn set_gain(&mut self, in_db: dsp::dB, out_db: dsp::dB) -> Result<(), VocoderError> {
-        self.in_db = in_db;
+    fn set_gain(&mut self, out_db: dsp::dB) -> Result<(), VocoderError> {
         self.out_db = out_db;
         Ok(())
     }

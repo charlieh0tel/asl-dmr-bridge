@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use ambe::Vocoder;
+use ambe::Codec;
 use ambe::test_harness::decode_test_frames;
 use ambe::test_vectors::TEST_FRAMES;
 
@@ -33,7 +33,7 @@ fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let backend = args.get(1).map(String::as_str).unwrap_or_else(|| usage());
 
-    let mut vocoder: Box<dyn Vocoder> = match backend {
+    let mut vocoder: Codec = match backend {
         #[cfg(feature = "thumbdv")]
         "thumbdv" => {
             let path = args.get(2).unwrap_or_else(|| {
@@ -61,7 +61,7 @@ fn main() -> std::io::Result<()> {
         _ => usage(),
     };
 
-    let pcm_bytes = decode_test_frames(vocoder.as_mut());
+    let pcm_bytes = decode_test_frames(vocoder.decoder());
 
     let fixtures_dir: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")

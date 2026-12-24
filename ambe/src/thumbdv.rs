@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use tracing::info;
 
-use crate::Vocoder;
+use crate::Decoder;
+use crate::Encoder;
 use crate::VocoderError;
 use crate::chip::ChipClient;
 use crate::chip::build_ambe_for_bits;
@@ -77,6 +78,11 @@ fn check_latency_timer(_path: &str) -> Result<(), VocoderError> {
 pub(crate) struct ThumbDv {
     port: Box<dyn serialport::SerialPort>,
     buf: Vec<u8>,
+    /// Last-set encoder input gain; the chip's GAIN packet carries
+    /// both directions, so each side's `set_gain` resends both.
+    in_db: dsp::dB,
+    /// Last-set decoder output gain.
+    out_db: dsp::dB,
 }
 
 impl ThumbDv {
@@ -98,6 +104,8 @@ impl ThumbDv {
         let mut dv = Self {
             port,
             buf: vec![0u8; MAX_PACKET],
+            in_db: dsp::dB::UNITY,
+            out_db: dsp::dB::UNITY,
         };
 
         dv.init()?;
@@ -162,9 +170,27 @@ impl ThumbDv {
         let (packet, _) = parse(&self.buf[..4 + payload_len])?;
         Ok(packet)
     }
+
+    fn send_gain(&mut self) -> Result<(), VocoderError> {
+        let in_byte = self.in_db.to_chip_byte();
+        let out_byte = self.out_db.to_chip_byte();
+        self.send_raw(&build_gain(in_byte, out_byte))?;
+        let response = self.recv()?;
+        if !is_gain_ack(&response) {
+            return Err(VocoderError::Init(format!(
+                "expected GAIN ack, got {response:?}"
+            )));
+        }
+        info!("ThumbDV gain set: in={} dB, out={} dB", in_byte, out_byte);
+        Ok(())
+    }
 }
 
-impl Vocoder for ThumbDv {
+// [TODO] @charlieh0tel: send chip RESET if field testing shows
+// audible inter-stream artifacts; replay RATEP+gain after.  Until
+// then the traits' default no-op reset is correct.
+
+impl Encoder for ThumbDv {
     fn encode(&mut self, pcm: &PcmFrame) -> Result<AmbeFrame, VocoderError> {
         self.send_raw(&build_audio(pcm))?;
         match self.recv()? {
@@ -175,6 +201,13 @@ impl Vocoder for ThumbDv {
         }
     }
 
+    fn set_gain(&mut self, in_db: dsp::dB) -> Result<(), VocoderError> {
+        self.in_db = in_db;
+        self.send_gain()
+    }
+}
+
+impl Decoder for ThumbDv {
     fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
         // None -> CMODE LOST_FRAME packet so the chip ignores the
         // (placeholder) channel data and emits a predictor frame-
@@ -192,22 +225,9 @@ impl Vocoder for ThumbDv {
         }
     }
 
-    // [TODO] @charlieh0tel: send chip RESET if field testing shows
-    // audible inter-stream artifacts; replay RATEP+gain after.  Until
-    // then the trait's default no-op reset is correct.
-
-    fn set_gain(&mut self, in_db: dsp::dB, out_db: dsp::dB) -> Result<(), VocoderError> {
-        let in_byte = in_db.to_chip_byte();
-        let out_byte = out_db.to_chip_byte();
-        self.send_raw(&build_gain(in_byte, out_byte))?;
-        let response = self.recv()?;
-        if !is_gain_ack(&response) {
-            return Err(VocoderError::Init(format!(
-                "expected GAIN ack, got {response:?}"
-            )));
-        }
-        info!("ThumbDV gain set: in={} dB, out={} dB", in_byte, out_byte);
-        Ok(())
+    fn set_gain(&mut self, out_db: dsp::dB) -> Result<(), VocoderError> {
+        self.out_db = out_db;
+        self.send_gain()
     }
 }
 
