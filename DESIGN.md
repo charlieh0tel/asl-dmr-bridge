@@ -507,7 +507,7 @@ dedicated OS thread (`dmr-wire/src/voice/codec_thread.rs`);
 FIFO and awaits a oneshot reply, so calls stay strictly ordered with
 no lock and never block a tokio worker.  A stuck chip still stalls
 `voice_task` -- BOTH ingress (DMR->FM) and egress (FM->DMR) -- until
-the per-frame reply deadline (`VOICE_TIMEOUT`: 100 ms serial, 200 ms
+the per-frame reply deadline (`VOICE_TIMEOUT`: 100 ms serial, 500 ms
 AMBEserver UDP; control requests get 2 s) fails the call, but
 USRP pacing, USRP receive and the Homebrew keepalive keep running
 in their own tasks.  A panicking codec call kills the thread; the

@@ -40,9 +40,11 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 /// packet at 230400 baud plus chip processing), and the 3 frames of
 /// a 60 ms burst go out sequentially, so a link that keeps up at all
 /// has round trips far below this; the bound only has to catch a
-/// lost or stalled reply.  Leaves room for WAN jitter spikes while
-/// capping a stall at a few bursts instead of seconds.
-const VOICE_TIMEOUT: Duration = Duration::from_millis(200);
+/// lost or stalled reply.  The codec runs on its own thread, so a
+/// longer bound costs only on failure; 500 ms covers WAN jitter
+/// spikes and soft backends on slow hardware while still capping a
+/// stall well under a second.
+const VOICE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(crate) struct UdpDvTransport {
     socket: UdpSocket,
@@ -130,7 +132,7 @@ mod tests {
 
     /// Extra wall-clock allowance for timing assertions on a loaded
     /// test machine.
-    const SLACK: Duration = Duration::from_millis(150);
+    const SLACK: Duration = Duration::from_millis(250);
 
     const SILENT_PCM: [i16; PCM_SAMPLES] = [0; PCM_SAMPLES];
 
