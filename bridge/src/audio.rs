@@ -106,6 +106,8 @@ fn build_agc(cfg: &config::AgcConfig, direction: &str) -> Option<Agc> {
             target_dbfs = cfg.target_dbfs,
             attack = ?cfg.attack,
             release = ?cfg.release,
+            gain_attack = ?cfg.gain_attack,
+            gain_release = ?cfg.gain_release,
             max_gain_db = cfg.max_gain_db,
             noise_gate_dbfs = cfg.noise_gate_dbfs,
             "AGC enabled ({direction})",
@@ -114,6 +116,8 @@ fn build_agc(cfg: &config::AgcConfig, direction: &str) -> Option<Agc> {
             target_dbfs: cfg.target_dbfs,
             attack: cfg.attack,
             release: cfg.release,
+            gain_attack: cfg.gain_attack,
+            gain_release: cfg.gain_release,
             max_gain_db: cfg.max_gain_db,
             noise_gate_dbfs: cfg.noise_gate_dbfs,
         }))

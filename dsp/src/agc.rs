@@ -6,12 +6,19 @@
 //! signal strength.  AGC tracks a peak envelope and steers gain toward
 //! a target dBFS so the FM listener hears consistent loudness.
 //!
-//! Standard one-pole envelope follower with asymmetric time
+//! Two cascaded one-pole smoothers, each with asymmetric time
 //! constants:
-//!   - signal getting louder -> envelope rises fast (attack), target
-//!     gain drops fast, we reduce gain quickly to avoid clipping.
-//!   - signal getting quieter -> envelope falls slow (release), gain
-//!     comes back up slowly to avoid pumping on speech pauses.
+//!   - envelope follower on |x| (`attack` / `release`): rises fast on
+//!     louder signals, falls slowly on quieter ones.
+//!   - gain smoother toward `target / envelope` (`gain_attack` /
+//!     `gain_release`): cuts gain fast when the envelope says louder,
+//!     restores it slowly to avoid pumping on speech pauses.
+//!
+//! The cascade's effective response is slower than either stage
+//! alone (with equal constants, roughly 2x the time constant).
+//!
+//! A noise gate on short-term RMS (with hysteresis) freezes the gain
+//! during pauses and hiss so it does not climb toward `max_gain_db`.
 //!
 //! `reset()` zeros state at call boundaries so each new talker starts
 //! from a clean baseline rather than inheriting the previous call's
@@ -27,6 +34,16 @@ use crate::chain::PcmStage;
 use crate::chain::StageSummary;
 use crate::chain::alpha_for;
 
+/// Gate level must rise this far above `noise_gate_dbfs` to reopen a
+/// closed gate, so a level hovering at the threshold doesn't chatter
+/// the gate open and shut.
+const GATE_HYSTERESIS_DB: f32 = 3.0;
+
+/// Time constant of the gate's short-term mean-square detector.  Fast
+/// enough that the gate closes within ~20 ms of a pause (before the
+/// slow gain can climb), slow enough to average hiss peaks away.
+const GATE_DETECTOR_TAU: Duration = Duration::from_millis(2);
+
 /// Static configuration for one AGC instance.
 #[derive(Debug, Clone, Copy)]
 pub struct AgcParams {
@@ -39,13 +56,21 @@ pub struct AgcParams {
     /// One-pole time constant for the envelope's fall on quieter
     /// signals.  Larger = smoother, less pumping.
     pub release: Duration,
+    /// One-pole time constant for the gain falling (signal louder
+    /// than target).
+    pub gain_attack: Duration,
+    /// One-pole time constant for the gain rising (signal quieter
+    /// than target).
+    pub gain_release: Duration,
     /// Cap on how much we amplify a quiet signal.  Prevents the AGC
     /// from boosting hum / noise floor when the input is silence.
     pub max_gain_db: f32,
-    /// Below this envelope level, freeze gain and stop tracking.
-    /// Prevents the AGC from chasing the noise floor during pauses
-    /// and ramping the gain up to `max_gain_db`, which would slam
-    /// background noise into the listener when speech resumes.
+    /// Below this short-term RMS level, freeze gain and stop
+    /// tracking; tracking resumes once the level is
+    /// `GATE_HYSTERESIS_DB` above it.  Prevents the AGC from chasing the noise floor
+    /// during pauses and ramping the gain up to `max_gain_db`, which
+    /// would slam background noise into the listener when speech
+    /// resumes.
     pub noise_gate_dbfs: f32,
 }
 
@@ -60,6 +85,8 @@ impl AgcParams {
             target_dbfs: -6.0,
             attack: Duration::from_millis(10),
             release: Duration::from_millis(200),
+            gain_attack: Duration::from_millis(10),
+            gain_release: Duration::from_millis(200),
             max_gain_db: 12.0,
             noise_gate_dbfs: -50.0,
         }
@@ -104,13 +131,31 @@ impl AgcSummary {
 }
 
 pub struct Agc {
+    /// Target peak (linear).
     target: f32,
+    /// Gain ceiling (linear).
     max_gain: f32,
-    noise_gate: f32,
-    attack_alpha: f32,
-    release_alpha: f32,
+    /// Mean square below which an open gate closes.
+    gate_close_power: f32,
+    /// Mean square at or above which a closed gate opens.
+    gate_open_power: f32,
+    /// One-pole alpha of the gate's mean-square detector.
+    gate_alpha: f32,
+    /// Short-term mean square of x, the gate's level detector.
+    gate_power: f32,
+    /// One-pole alphas for the envelope rising / falling.
+    env_attack_alpha: f32,
+    env_release_alpha: f32,
+    /// One-pole alphas for the gain falling / rising.
+    gain_attack_alpha: f32,
+    gain_release_alpha: f32,
+    /// Peak envelope of |x| (linear).
     envelope: f32,
+    /// Smoothed gain applied to the output (linear).
     gain: f32,
+    /// Whether the noise gate lets the gain track.  Starts closed:
+    /// the level must clear `gate_open_power` first.
+    gate_is_open: bool,
     summary: AgcSummary,
 }
 
@@ -119,11 +164,17 @@ impl Agc {
         Self {
             target: db_to_linear(params.target_dbfs),
             max_gain: db_to_linear(params.max_gain_db),
-            noise_gate: db_to_linear(params.noise_gate_dbfs),
-            attack_alpha: alpha_for(params.attack),
-            release_alpha: alpha_for(params.release),
+            gate_close_power: db_to_linear(params.noise_gate_dbfs).powi(2),
+            gate_open_power: db_to_linear(params.noise_gate_dbfs + GATE_HYSTERESIS_DB).powi(2),
+            gate_alpha: alpha_for(GATE_DETECTOR_TAU),
+            gate_power: 0.0,
+            env_attack_alpha: alpha_for(params.attack),
+            env_release_alpha: alpha_for(params.release),
+            gain_attack_alpha: alpha_for(params.gain_attack),
+            gain_release_alpha: alpha_for(params.gain_release),
             envelope: 0.0,
             gain: 1.0,
+            gate_is_open: false,
             summary: AgcSummary::default(),
         }
     }
@@ -144,38 +195,31 @@ impl PcmStage for Agc {
 
             // Envelope follower: fast attack, slow release.
             let env_alpha = if abs_x > self.envelope {
-                self.attack_alpha
+                self.env_attack_alpha
             } else {
-                self.release_alpha
+                self.env_release_alpha
             };
             self.envelope += env_alpha * (abs_x - self.envelope);
 
-            // Noise-floor gate on the instantaneous sample: when |x|
-            // is below the gate we freeze gain.  Speech samples sit
-            // well above the gate so the slow gain follower tracks
-            // normally; pauses and noise consistently fall below it
-            // and the gain stays put rather than chasing the noise
-            // floor up toward max_gain.  The envelope keeps updating
-            // either way so it stays current for the next syllable.
-            //
-            // Correctness depends on `release_alpha` being slow:
-            // during a long gated stretch the envelope decays toward
-            // 0, so the FIRST unmuted sample after silence has
-            // target_gain = target / tiny_envelope clamped to
-            // max_gain.  With release_alpha ~1.25e-4 the actual gain
-            // barely moves on that single sample.  A faster release
-            // would let it lurch up before the gate has a chance to
-            // re-fire on a louder syllable.
-            if abs_x >= self.noise_gate {
-                let target_gain = (self.target / self.envelope.max(1e-6)).min(self.max_gain);
-                // Smooth gain asymmetrically: target below current
-                // (signal louder than expected) -> attack fast;
-                // target above current (signal quieter) -> release
-                // slow.
+            // Noise gate on short-term RMS, not |x|: hiss whose peaks
+            // poke above the threshold has an RMS below it, so the
+            // gain stays frozen instead of creeping up.  Not on the
+            // slow peak envelope either: that takes ~1 s to decay
+            // through the gate after speech stops, while the gain
+            // climbs.  The envelope keeps updating either way so it
+            // stays current for the next syllable.
+            self.gate_power += self.gate_alpha * (x * x - self.gate_power);
+            self.gate_is_open = if self.gate_is_open {
+                self.gate_power >= self.gate_close_power
+            } else {
+                self.gate_power >= self.gate_open_power
+            };
+            if self.gate_is_open {
+                let target_gain = (self.target / self.envelope).min(self.max_gain);
                 let gain_alpha = if target_gain < self.gain {
-                    self.attack_alpha
+                    self.gain_attack_alpha
                 } else {
-                    self.release_alpha
+                    self.gain_release_alpha
                 };
                 self.gain += gain_alpha * (target_gain - self.gain);
             } else {
@@ -205,6 +249,8 @@ impl PcmStage for Agc {
     fn reset(&mut self) {
         self.envelope = 0.0;
         self.gain = 1.0;
+        self.gate_power = 0.0;
+        self.gate_is_open = false;
     }
 
     fn take_summary(&mut self) -> Option<StageSummary> {
@@ -221,6 +267,10 @@ fn db_to_linear(db: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::chain::FULL_SCALE;
+
+    /// Samples the envelope needs to rise past the gate's open
+    /// threshold on speech-level input.
+    const ONSET_SAMPLES: u64 = 8;
 
     /// Run one i16 frame through `agc` (normalize, process, round).
     fn process(agc: &mut Agc, buf: &mut [i16]) {
@@ -318,11 +368,9 @@ mod tests {
         // noise_gate_dbfs = -200 effectively disables the gate so
         // this test isolates the max_gain cap.
         let mut agc = Agc::new(AgcParams {
-            target_dbfs: -6.0,
-            attack: Duration::from_millis(10),
-            release: Duration::from_millis(200),
             max_gain_db: 0.0,
             noise_gate_dbfs: -200.0,
+            ..AgcParams::default_voice()
         });
         let peak = run_constant(&mut agc, -30.0, 200);
         let peak_db = 20.0 * peak.log10();
@@ -363,13 +411,61 @@ mod tests {
     }
 
     #[test]
+    fn noise_gate_holds_gain_on_hiss() {
+        // Uniform hiss peaking at -46 dBFS: ~10% of samples are above
+        // the gate's -47 dBFS open threshold, but its RMS (-51 dBFS)
+        // is below the -50 dBFS gate.  An instantaneous-|x| gate would
+        // let those samples pull gain toward max_gain.
+        const HISS_PEAK_DBFS: f32 = -46.0;
+        const FRAMES: usize = 200;
+        let mut agc = Agc::new(AgcParams::default_voice());
+        let amp = db_to_linear(HISS_PEAK_DBFS) * FULL_SCALE;
+        let mut seed: u32 = 1;
+        for _ in 0..FRAMES {
+            let mut buf = [0i16; 160];
+            for s in &mut buf {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let uniform = f32::from((seed >> 16) as u16) / f32::from(u16::MAX) * 2.0 - 1.0;
+                *s = (amp * uniform).round() as i16;
+            }
+            process(&mut agc, &mut buf);
+        }
+        assert!(
+            (agc.gain - 1.0).abs() < 0.01,
+            "gain drifted on hiss: {}",
+            agc.gain
+        );
+    }
+
+    #[test]
+    fn noise_gate_hysteresis_holds_open_just_below_threshold() {
+        // Opened by speech, the gate stays open with the envelope
+        // 1 dB above the threshold (inside the hysteresis band),
+        // closes 1 dB below it, and does not reopen in the band.
+        let mut agc = Agc::new(AgcParams::default_voice());
+        let _ = run_constant(&mut agc, -12.0, 50);
+        let _ = run_constant(&mut agc, -49.0, 200);
+        assert!(agc.gate_is_open, "gate closed inside hysteresis band");
+        let _ = run_constant(&mut agc, -51.0, 200);
+        assert!(!agc.gate_is_open, "gate open below threshold");
+        let _ = run_constant(&mut agc, -49.0, 200);
+        assert!(!agc.gate_is_open, "gate reopened inside hysteresis band");
+    }
+
+    #[test]
     fn summary_tracks_gain_and_frozen_samples() {
         let mut agc = Agc::new(AgcParams::default_voice());
         // 100 frames of -12 dBFS converges gain above 1.0.
         let _ = run_constant(&mut agc, -12.0, 100);
         let s = summary(&mut agc);
         assert_eq!(s.samples, 100 * 160);
-        assert_eq!(s.frozen_samples, 0); // -12 dBFS is well above gate
+        // -12 dBFS is well above the gate; only the first samples,
+        // while the envelope rises from zero, stay frozen.
+        assert!(
+            s.frozen_samples < ONSET_SAMPLES,
+            "frozen {}",
+            s.frozen_samples
+        );
         let gmax = s.gain_max.unwrap();
         let gmin = s.gain_min.unwrap();
         assert!(gmax > 1.0 && gmin >= 1.0);

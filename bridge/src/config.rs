@@ -157,7 +157,17 @@ pub(crate) struct AgcConfig {
     pub(crate) attack: Duration,
     #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
     pub(crate) release: Duration,
+    /// Gain-smoother time constant for cutting gain (signal louder
+    /// than target).  Cascaded after the envelope's `attack`.
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
+    pub(crate) gain_attack: Duration,
+    /// Gain-smoother time constant for restoring gain (signal quieter
+    /// than target).  Cascaded after the envelope's `release`.
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
+    pub(crate) gain_release: Duration,
     pub(crate) max_gain_db: f32,
+    /// Short-term RMS level below which gain freezes; reopens 3 dB
+    /// above it.
     pub(crate) noise_gate_dbfs: f32,
 }
 
@@ -170,6 +180,8 @@ impl Default for AgcConfig {
             target_dbfs: -6.0,
             attack: Duration::from_millis(10),
             release: Duration::from_millis(120),
+            gain_attack: Duration::from_millis(10),
+            gain_release: Duration::from_millis(120),
             max_gain_db: 18.0,
             noise_gate_dbfs: -50.0,
         }

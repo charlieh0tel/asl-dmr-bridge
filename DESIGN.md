@@ -181,7 +181,10 @@ order, each left out when disabled:
 1. Static trim, `[gain].*_db`.
 2. FM->DMR only: voice-band HP4 @ 250 Hz + LP2 @ 3 kHz
    (`[encode_filter]`).
-3. AGC, `[agc.*]`.  Does not bound its own output.
+3. AGC, `[agc.*]`: peak envelope follower cascaded with a gain
+   smoother, each with its own attack/release; gain frozen while a
+   ~2 ms short-term RMS is under `noise_gate_dbfs` (3 dB hysteresis).
+   Does not bound its own output.
 4. Look-ahead limiter, `[limiter.*]`: 2 ms look-ahead, gain reduction
    ramped in ahead of each peak and released smoothly across frames,
    configurable ceiling.  Always present when the AGC is enabled.
