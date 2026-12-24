@@ -100,6 +100,10 @@ stream_timeout = "5s"
 # Max single-call duration before forced terminator; TX then stays
 # locked out until the FM side unkeys (stuck-key safeguard).
 # tx_timeout = "180s"           # default
+# Max gap in keyed FM audio before a TX call ends as if unkeyed
+# (covers a lost USRP unkey); also clears a TX lockout once FM audio
+# has been absent this long.
+# fm_idle_timeout = "500ms"     # default
 
 
 # Brandmeister master connection.

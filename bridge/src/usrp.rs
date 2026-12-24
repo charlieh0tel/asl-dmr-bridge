@@ -38,6 +38,9 @@ use pcm_utils::wav::WavRecorder;
 /// `AudioFrame` to `voice_task`.  Non-voice frame types (DTMF, text)
 /// are dropped at this seam since the voice path doesn't consume them.
 ///
+/// Voice frames are dropped (and counted) when `voice_task`'s channel
+/// is full; PTT transitions (unkey) wait for room instead.
+///
 /// Only packets whose source address matches `remote` are accepted;
 /// everything else is dropped with a warn log.  ASL3 is the sole
 /// peer in this bridge -- accepting voice from arbitrary senders
@@ -107,15 +110,31 @@ pub(crate) async fn rx_task(
                         {
                             lim.process(buf);
                         }
+                        let is_voice = frame.keyup && samples.is_some();
                         let audio = AudioFrame {
                             keyup: frame.keyup,
                             samples,
                             dmr_stream_id: None,
                         };
-                        // try_send rather than send().await: backpressuring
-                        // the recv loop would just push the drop down to
-                        // the kernel UDP buffer where we couldn't see it.
-                        // Better to drop visibly here.
+                        if !is_voice {
+                            // PTT transitions are never dropped: a lost
+                            // unkey holds TX open until fm_idle_timeout.
+                            // voice_task drains promptly, so wait for room.
+                            let sent = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => false,
+                                r = tx.send(audio) => r.is_ok(),
+                            };
+                            if !sent {
+                                finalize_fm_in_agc_call(agc.as_mut(), &mut had_voice_in_call);
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        // Voice: try_send rather than send().await:
+                        // backpressuring the recv loop would just push
+                        // the drop down to the kernel UDP buffer where we
+                        // couldn't see it.  Better to drop visibly here.
                         match tx.try_send(audio) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -543,6 +562,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rx_task_never_drops_unkey_when_channel_full() {
+        const VOICE_FRAMES: usize = 3;
+        const SETTLE: Duration = Duration::from_millis(50);
+        const RECV_TIMEOUT: Duration = Duration::from_secs(5);
+
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let listen_addr = socket.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::channel::<AudioFrame>(1);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let task = tokio::spawn(rx_task(
+            socket,
+            tx,
+            None,
+            sender.local_addr().unwrap(),
+            false,
+            None,
+            None,
+            cancel.clone(),
+        ));
+
+        // Fill the channel with voice, then unkey while it is full.
+        let voice = make_voice_frame().serialize(false);
+        for _ in 0..VOICE_FRAMES {
+            sender.send_to(&voice, listen_addr).await.unwrap();
+        }
+        let unkey = Frame {
+            keyup: false,
+            audio: None,
+            ..make_voice_frame()
+        }
+        .serialize(false);
+        sender.send_to(&unkey, listen_addr).await.unwrap();
+        tokio::time::sleep(SETTLE).await;
+
+        let unkey = loop {
+            let frame = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+                .await
+                .expect("unkey never arrived")
+                .unwrap();
+            if !frame.keyup {
+                break frame;
+            }
+        };
+        assert!(unkey.samples.is_none());
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn tx_task_sends_queued_unkey_after_cancel() {
         const VOICE_FRAMES: usize = 3;
         const TALKGROUP: u32 = 9;
@@ -695,6 +764,7 @@ mod tests {
             hang_time: Duration::from_millis(500),
             stream_timeout: Duration::from_secs(10),
             tx_timeout: Duration::from_secs(180),
+            fm_idle_timeout: Duration::from_millis(500),
             shutdown_drain: CODEC_BUDGET,
             repeater_id: dmr_types::DmrId::try_from(2).unwrap(),
             src_id: dmr_types::SubscriberId::try_from(2).unwrap(),

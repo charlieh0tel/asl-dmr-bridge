@@ -160,6 +160,7 @@ fn test_voice_config() -> VoiceConfig {
         hang_time: Duration::from_millis(500),
         stream_timeout: Duration::from_secs(10),
         tx_timeout: Duration::from_secs(180),
+        fm_idle_timeout: Duration::from_millis(500),
         shutdown_drain: Duration::from_secs(1),
         repeater_id: DmrId::try_from(12345).unwrap(),
         src_id: SubscriberId::try_from(12345).unwrap(),
@@ -920,6 +921,92 @@ async fn tx_lockout_cleared_by_unkey() {
     assert!(matches!(m.state, PttState::Tx(_)));
     let hdr = Dmrd::parse(dmrd_out_rx.try_recv().expect("expected header").packet()).unwrap();
     assert_eq!(hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+}
+
+/// Back-date a TX call's last keyed audio past `fm_idle_timeout`, as
+/// if the unkey was lost.
+fn lose_unkey(m: &mut PttMachine) {
+    let PttState::Tx(ref mut tx) = m.state else {
+        panic!("expected Tx");
+    };
+    tx.last_audio = Instant::now() - test_voice_config().fm_idle_timeout;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_deadline_tracks_fm_idle() {
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
+    m.on_audio(&voice_audio()).await;
+    let PttState::Tx(ref tx) = m.state else {
+        panic!("expected Tx");
+    };
+    assert_eq!(
+        m.deadline(),
+        tx.last_audio + test_voice_config().fm_idle_timeout
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_lost_unkey_ends_after_fm_idle_without_lockout() {
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
+    for _ in 0..=FRAMES_PER_BURST {
+        m.on_audio(&voice_audio()).await;
+    }
+    lose_unkey(&mut m);
+    m.on_timeout().await;
+    assert!(matches!(m.state, PttState::Idle));
+    assert!(m.tx_lockout.is_none(), "FM idle must not lock out");
+    let out: Vec<_> = std::iter::from_fn(|| dmrd_out_rx.try_recv()).collect();
+    assert_tx_stream_order(&out);
+    // The next over starts a fresh call.
+    m.on_audio(&voice_audio()).await;
+    assert!(matches!(m.state, PttState::Tx(_)));
+    let hdr = Dmrd::parse(dmrd_out_rx.try_recv().expect("expected header").packet()).unwrap();
+    assert_eq!(hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_timeout_before_fm_idle_still_locks_out() {
+    // Both limits passed: tx_timeout wins, so a stuck key locks out.
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
+    m.on_audio(&voice_audio()).await;
+    lose_unkey(&mut m);
+    if let PttState::Tx(ref mut tx) = m.state {
+        tx.started = Instant::now() - test_voice_config().tx_timeout;
+    }
+    m.on_timeout().await;
+    assert!(m.tx_lockout.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_lockout_cleared_by_fm_idle() {
+    // Stuck key released but its unkey lost: the next over, arriving
+    // after an FM-idle gap, must not be swallowed by the lockout.
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
+    run_stuck_key_past_timeout(&mut m, &mut dmrd_out_rx).await;
+    m.tx_lockout = Some(Instant::now() - test_voice_config().fm_idle_timeout);
+    m.on_audio(&voice_audio()).await;
+    assert!(m.tx_lockout.is_none());
+    assert!(matches!(m.state, PttState::Tx(_)));
+    let hdr = Dmrd::parse(dmrd_out_rx.try_recv().expect("expected header").packet()).unwrap();
+    assert_eq!(hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_timeout_enforced_on_audio_backlog() {
+    // Keyed audio past tx_timeout ends the call even if the
+    // select-loop timeout never got to run.
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
+    m.on_audio(&voice_audio()).await;
+    if let PttState::Tx(ref mut tx) = m.state {
+        tx.started = Instant::now() - test_voice_config().tx_timeout;
+    }
+    m.on_audio(&voice_audio()).await;
+    assert!(matches!(m.state, PttState::Idle));
+    assert!(m.tx_lockout.is_some());
+    let pkts: Vec<_> = std::iter::from_fn(|| dmrd_out_rx.try_recv())
+        .map(|out| Dmrd::parse(out.packet()).unwrap())
+        .collect();
+    assert_eq!(count_dtype(&pkts, DATA_TYPE_VOICE_TERMINATOR), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

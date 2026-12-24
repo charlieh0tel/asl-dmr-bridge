@@ -99,6 +99,8 @@ pub(crate) struct TxCall {
     vseq: u8,
     pcm_buf: Vec<PcmFrame>,
     pub(crate) started: Instant,
+    /// When keyed FM audio last arrived; drives `fm_idle_timeout`.
+    pub(crate) last_audio: Instant,
     /// Pre-encoded embedded-LC fragment sets cycled across
     /// superframes.  At minimum one entry (the voice LC); when the
     /// configured callsign fits as a Talker Alias header, a second
@@ -193,13 +195,15 @@ pub(crate) struct PttMachine {
     callsign_lookup: Option<CallsignLookup>,
     cancel: CancellationToken,
     pub(crate) state: PttState,
-    /// Set when a TX call hits `tx_timeout`; cleared by the next FM
-    /// unkey.  While set, keyed FM audio is dropped so a stuck PTT
-    /// can't re-key the network in `tx_timeout`-long chunks.  Kept
-    /// orthogonal to `state` (not a `PttState` variant) so inbound
-    /// DMR RX still proceeds as from Idle during lockout without an
-    /// RX call silently clearing the lockout.
-    tx_locked_out: bool,
+    /// `Some(last keyed FM audio seen)` while TX is locked out.  Set
+    /// when a TX call hits `tx_timeout`; cleared by the next FM unkey,
+    /// or by keyed audio arriving after `fm_idle_timeout` without any
+    /// (the key was released but its unkey lost).  While set, keyed FM
+    /// audio is dropped so a stuck PTT can't re-key the network in
+    /// `tx_timeout`-long chunks.  Kept orthogonal to `state` (not a
+    /// `PttState` variant) so inbound DMR RX still proceeds as from
+    /// Idle during lockout without an RX call silently clearing it.
+    pub(crate) tx_lockout: Option<Instant>,
     diag: super::diagnostics::CallDiagnostics,
     /// FM->DMR pre-encode filter; resets at TX call start.
     pre_encode_filter: Option<BiquadCascade<3>>,
@@ -248,7 +252,7 @@ impl PttMachine {
             callsign_lookup,
             cancel,
             state: PttState::Idle,
-            tx_locked_out: false,
+            tx_lockout: None,
             diag,
             pre_encode_filter,
         }
@@ -336,7 +340,8 @@ impl PttMachine {
         match &self.state {
             PttState::Rx(rx) => rx.last_voice + self.config.stream_timeout,
             PttState::RxHang(dl) => *dl,
-            PttState::Tx(tx) => tx.started + self.config.tx_timeout,
+            PttState::Tx(tx) => (tx.started + self.config.tx_timeout)
+                .min(tx.last_audio + self.config.fm_idle_timeout),
             PttState::Idle => Instant::now() + Duration::from_secs(3600),
         }
     }
@@ -685,6 +690,20 @@ impl PttMachine {
         }
     }
 
+    /// End a TX call: flush, terminator, call-end bookkeeping.
+    async fn end_tx_call(&mut self, mut tx: TxCall, reason: TerminationReason) {
+        self.flush_tx(&mut tx).await;
+        let term = self.build_tx_terminator(&mut tx);
+        info!(
+            stream_id = tx.stream_id,
+            reason = reason.as_str(),
+            "TX terminator"
+        );
+        self.send_control_dmrd(term, "tx_terminator");
+        self.stats.call_end(CallDirection::FmToDmr, reason);
+        self.on_tx_call_end(tx.stream_id);
+    }
+
     // --- Event handlers ---
 
     pub(crate) async fn on_control(&mut self, event: ControlEvent) {
@@ -925,24 +944,17 @@ impl PttMachine {
         }
 
         if !frame.keyup {
-            if self.tx_locked_out {
-                self.tx_locked_out = false;
+            if self.tx_lockout.take().is_some() {
                 info!("TX lockout cleared by unkey");
             }
             // Unkey: if we were TX'ing, flush + terminator.  Stray
             // unkey while in Rx/RxHang/Idle is a no-op and must NOT
             // clobber state.
             if matches!(self.state, PttState::Tx(_)) {
-                let PttState::Tx(mut tx) = self.take_state() else {
+                let PttState::Tx(tx) = self.take_state() else {
                     unreachable!("just matched Tx");
                 };
-                self.flush_tx(&mut tx).await;
-                let term = self.build_tx_terminator(&mut tx);
-                info!(stream_id = tx.stream_id, "TX terminator");
-                self.send_control_dmrd(term, "tx_terminator");
-                self.stats
-                    .call_end(CallDirection::FmToDmr, TerminationReason::Normal);
-                self.on_tx_call_end(tx.stream_id);
+                self.end_tx_call(tx, TerminationReason::Normal).await;
             }
             return;
         }
@@ -951,7 +963,17 @@ impl PttMachine {
             return;
         };
 
-        if self.tx_locked_out || matches!(self.state, PttState::Rx(_) | PttState::RxHang(_)) {
+        let now = Instant::now();
+        if let Some(last) = self.tx_lockout {
+            if now.duration_since(last) < self.config.fm_idle_timeout {
+                self.tx_lockout = Some(now);
+                return;
+            }
+            self.tx_lockout = None;
+            info!("TX lockout cleared: FM audio was idle");
+        }
+
+        if matches!(self.state, PttState::Rx(_) | PttState::RxHang(_)) {
             return;
         }
 
@@ -981,7 +1003,8 @@ impl PttMachine {
                 dmrd_seq: 0,
                 vseq: 0,
                 pcm_buf: Vec::with_capacity(FRAMES_PER_BURST),
-                started: Instant::now(),
+                started: now,
+                last_audio: now,
                 lc_rotation,
                 superframe_idx: 0,
             };
@@ -1006,6 +1029,14 @@ impl PttMachine {
         let PttState::Tx(mut tx) = self.take_state() else {
             unreachable!("state was checked above");
         };
+        if now >= tx.started + self.config.tx_timeout {
+            // A steady audio backlog can keep voice_task's timeout arm
+            // from firing; enforce the stuck-key limit here too.
+            self.state = PttState::Tx(tx);
+            self.on_timeout().await;
+            return;
+        }
+        tx.last_audio = now;
         tx.pcm_buf.push(audio);
         if tx.pcm_buf.len() >= FRAMES_PER_BURST {
             let pcm: [PcmFrame; FRAMES_PER_BURST] = tx.pcm_buf[..FRAMES_PER_BURST]
@@ -1041,20 +1072,22 @@ impl PttMachine {
                 debug!("RX hang expired");
                 // state already Idle from mem::replace.
             }
-            PttState::Tx(mut tx) => {
+            PttState::Tx(tx) => {
                 let now = Instant::now();
                 if now >= tx.started + self.config.tx_timeout {
+                    // Keyed audio is recent here (else the FM-idle
+                    // timeout would have ended the call): a stuck key.
                     warn!(
                         stream_id = tx.stream_id,
-                        "TX timeout; locking out TX until unkey"
+                        "TX timeout; locking out TX until unkey or FM idle"
                     );
-                    self.tx_locked_out = true;
-                    self.flush_tx(&mut tx).await;
-                    let term = self.build_tx_terminator(&mut tx);
-                    self.send_control_dmrd(term, "tx_timeout_terminator");
-                    self.stats
-                        .call_end(CallDirection::FmToDmr, TerminationReason::TxTimeout);
-                    self.on_tx_call_end(tx.stream_id);
+                    self.tx_lockout = Some(now);
+                    self.end_tx_call(tx, TerminationReason::TxTimeout).await;
+                } else if now >= tx.last_audio + self.config.fm_idle_timeout {
+                    // Unkey lost (UDP drop, FM peer restart): end the
+                    // call normally, no lockout.
+                    warn!(stream_id = tx.stream_id, "FM audio stopped without unkey");
+                    self.end_tx_call(tx, TerminationReason::FmIdleTimeout).await;
                 } else {
                     self.state = PttState::Tx(tx);
                 }
@@ -1081,13 +1114,8 @@ impl PttMachine {
                 // make sure the FM peer ends up unkeyed.
                 let _ = self.audio_tx.send(make_unkey_frame(None)).await;
             }
-            PttState::Tx(mut tx) => {
-                self.flush_tx(&mut tx).await;
-                let term = self.build_tx_terminator(&mut tx);
-                self.send_control_dmrd(term, "tx_shutdown_terminator");
-                self.stats
-                    .call_end(CallDirection::FmToDmr, TerminationReason::Shutdown);
-                self.on_tx_call_end(tx.stream_id);
+            PttState::Tx(tx) => {
+                self.end_tx_call(tx, TerminationReason::Shutdown).await;
             }
             PttState::Idle => {}
         }

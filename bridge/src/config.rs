@@ -535,13 +535,26 @@ pub(crate) struct DmrConfig {
         default = "default_tx_timeout"
     )]
     pub(crate) tx_timeout: Duration,
+    #[serde(
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required",
+        default = "default_fm_idle_timeout"
+    )]
+    pub(crate) fm_idle_timeout: Duration,
 }
 
 /// Stuck-key safeguard for FM-side PTT that never releases: on
 /// expiry the TX call ends and TX stays locked out until the FM side
-/// unkeys.
+/// unkeys or goes idle for `fm_idle_timeout`.
 fn default_tx_timeout() -> Duration {
     Duration::from_secs(180)
+}
+
+/// Lost-unkey safeguard: a TX call whose keyed FM audio (one frame
+/// per 20 ms while keyed) stops this long without an unkey ends as if
+/// unkeyed.  Long enough to ride out network jitter, short enough
+/// that a lost unkey barely extends the over.
+fn default_fm_idle_timeout() -> Duration {
+    Duration::from_millis(500)
 }
 
 /// DMR network selection.

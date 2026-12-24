@@ -386,11 +386,26 @@ lost terminators.
 **Hang timer**: `RxHang(deadline)` delays returning to Idle so brief
 pauses in speech don't drop PTT.  TX attempts during hang are ignored.
 
+**FM idle timeout**: `fm_idle_timeout` (default 500ms) ends a Tx
+call normally (flush + terminator, reason `fm_idle_timeout`, no
+lockout) when keyed FM audio stops without an unkey -- the unkey was
+lost (UDP drop, ASL restart).  usrp rx_task never drops unkey frames
+(it waits for room in voice_task's channel; only voice frames drop),
+but loss upstream of the bridge still happens.  voice_task polls
+timeouts after its inputs, so a backlog of queued audio after a codec
+stall is handled before the call is judged idle.
+
 **TX timeout**: `tx_timeout` (default 180s) forces Tx -> Idle with
 terminator if a call runs too long, and sets a TX lockout: further
 keyed FM audio is dropped (no new call) until the FM side unkeys, so
-a stuck PTT can't re-key the network.  The lockout is a flag
-orthogonal to the state; inbound DMR RX proceeds normally during it.
+a stuck PTT can't re-key the network.  Given the FM idle timeout,
+keyed audio is recent whenever `tx_timeout` fires, so only a truly
+stuck key locks out.  Keyed audio arriving after an `fm_idle_timeout`
+gap also clears the lockout (the key was released but its unkey
+lost), so a lost unkey never swallows the next over.  The lockout is
+a flag orthogonal to the state; inbound DMR RX proceeds normally
+during it.  on_audio also enforces `tx_timeout`, since a steady audio
+backlog can starve the select loop's timeout arm.
 
 **Shutdown** (`on_shutdown`): on cancel, cleanly emit unkey (if Rx)
 or terminator (if Tx) so the peer sees a graceful end.  The
