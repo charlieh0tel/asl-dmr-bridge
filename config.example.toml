@@ -97,7 +97,8 @@ call_type = "group"             # group | private
 hang_time = "500ms"
 # Max gap before a DMR stream is considered lost.
 stream_timeout = "5s"
-# Max single-call duration before forced terminator.
+# Max single-call duration before forced terminator; TX then stays
+# locked out until the FM side unkeys (stuck-key safeguard).
 # tx_timeout = "180s"           # default
 
 

@@ -367,7 +367,10 @@ lost terminators.
 pauses in speech don't drop PTT.  TX attempts during hang are ignored.
 
 **TX timeout**: `tx_timeout` (default 180s) forces Tx -> Idle with
-terminator if a call runs too long.
+terminator if a call runs too long, and sets a TX lockout: further
+keyed FM audio is dropped (no new call) until the FM side unkeys, so
+a stuck PTT can't re-key the network.  The lockout is a flag
+orthogonal to the state; inbound DMR RX proceeds normally during it.
 
 **Shutdown** (`on_shutdown`): on cancel, cleanly emit unkey (if Rx)
 or terminator (if Tx) so the peer sees a graceful end.
