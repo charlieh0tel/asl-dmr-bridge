@@ -20,6 +20,7 @@ use dsp::chain::Gain;
 use dsp::chain::PcmStage;
 use dsp::dB;
 use dsp::limiter::Limiter;
+use dsp::limiter::LimiterParams;
 
 use crate::config;
 use crate::config::RuntimeConfig;
@@ -65,7 +66,7 @@ fn build_chain(
         (gain_db != 0.0).then(|| Box::new(Gain::new(dB(gain_db))) as Box<dyn PcmStage>),
         voice_filter.then(|| Box::new(pre_encode_voice_8khz()) as Box<dyn PcmStage>),
         build_agc(agc, direction).map(|s| Box::new(s) as Box<dyn PcmStage>),
-        build_limiter(limiter, direction).map(|s| Box::new(s) as Box<dyn PcmStage>),
+        build_limiter(limiter, agc.enabled, direction).map(|s| Box::new(s) as Box<dyn PcmStage>),
     ]
     .into_iter()
     .flatten()
@@ -74,13 +75,24 @@ fn build_chain(
 }
 
 /// Build a limiter from its config block, or `None` when disabled.
-fn build_limiter(cfg: &config::LimiterConfig, direction: &str) -> Option<Limiter> {
-    if cfg.enabled {
+/// An enabled AGC forces it on: the AGC does not bound its own
+/// output.
+fn build_limiter(
+    cfg: &config::LimiterConfig,
+    agc_enabled: bool,
+    direction: &str,
+) -> Option<Limiter> {
+    if cfg.enabled || agc_enabled {
         info!(
             ceiling_dbfs = cfg.ceiling_dbfs,
+            release = ?cfg.release,
+            forced_by_agc = !cfg.enabled,
             "limiter enabled ({direction})"
         );
-        Some(Limiter::new(cfg.ceiling_dbfs))
+        Some(Limiter::new(LimiterParams {
+            ceiling: dB(cfg.ceiling_dbfs),
+            release: cfg.release,
+        }))
     } else {
         info!("limiter disabled ({direction})");
         None
@@ -140,6 +152,7 @@ mod tests {
         config::LimiterConfig {
             enabled: true,
             ceiling_dbfs,
+            ..config::LimiterConfig::default()
         }
     }
 
@@ -224,6 +237,15 @@ mod tests {
         // AGC pushes toward -1 dBFS; the limiter after it caps at -6.
         const CEILING_DBFS: f32 = -6.0;
         let mut chain = build_chain("test", 0.0, false, &agc(-1.0, 24.0), &limiter(CEILING_DBFS));
+        let peak = settled_peak_dbfs(&mut chain, &[(1000.0, -20.0)]);
+        assert!(peak <= CEILING_DBFS + 0.1, "peak {peak} over ceiling");
+    }
+
+    #[test]
+    fn agc_brings_limiter() {
+        // AGC alone still gets the default limiter after it.
+        const CEILING_DBFS: f32 = -1.0;
+        let mut chain = build_chain("test", 0.0, false, &agc(0.0, 24.0), &off_limiter());
         let peak = settled_peak_dbfs(&mut chain, &[(1000.0, -20.0)]);
         assert!(peak <= CEILING_DBFS + 0.1, "peak {peak} over ceiling");
     }

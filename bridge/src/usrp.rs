@@ -32,6 +32,7 @@ use dsp::chain::Chain;
 use dsp::chain::StageSummary;
 use dsp::levels::LevelAccumulator;
 use dsp::levels::fmt_dbfs;
+use dsp::limiter::LimiterSummary;
 use pcm_utils::wav::WavRecorder;
 
 /// Receive USRP packets from the socket, strip the wire-only fields
@@ -424,6 +425,7 @@ fn emit_call_chain(dir: &str, stream_id: Option<u32>, chain: &mut Chain) {
     for stage in &s.stages {
         match stage {
             StageSummary::Agc(agc) => emit_call_agc(dir, &stream_id, agc),
+            StageSummary::Limiter(lim) => emit_call_limiter(dir, &stream_id, lim),
         }
     }
     if s.clipped_samples > 0 {
@@ -441,17 +443,10 @@ fn emit_call_agc(dir: &str, stream_id: &str, s: &AgcSummary) {
         return;
     }
     let frozen_pct = (s.frozen_samples as f64 * 100.0) / s.samples as f64;
-    let limited_pct = (s.limited_samples as f64 * 100.0) / s.samples as f64;
-    // gr_min reports the deepest gain reduction the limiter
-    // applied during the call.  None -> limiter never engaged ->
-    // log "0.0 dB" (no reduction).  clipped is samples where the
-    // post-limiter safety clamp fired; > 0 means the limiter let
-    // a peak through and is the definitive failure indicator.
     info!(
         "call_agc dir={dir}{stream_id} samples={} \
          frozen={}/{} ({:.1}%) gain_min={} gain_mean={} \
-         gain_max={} peak_in={} peak_out={} \
-         limited={}/{} ({:.1}%) gr_min={} clipped={}",
+         gain_max={} peak_in={} peak_out={}",
         s.samples,
         s.frozen_samples,
         s.samples,
@@ -461,11 +456,25 @@ fn emit_call_agc(dir: &str, stream_id: &str, s: &AgcSummary) {
         fmt_db(s.gain_max.unwrap_or(1.0)),
         fmt_dbfs(linear_to_dbfs(f64::from(s.peak_in))),
         fmt_dbfs(linear_to_dbfs(f64::from(s.peak_out))),
+    );
+}
+
+/// Emit `call_limiter dir=<dir> ...` for one call's `LimiterSummary`.
+/// `gr_min` is the deepest gain reduction applied; "0.0 dB" when the
+/// limiter never engaged.
+fn emit_call_limiter(dir: &str, stream_id: &str, s: &LimiterSummary) {
+    if s.samples == 0 {
+        return;
+    }
+    let limited_pct = (s.limited_samples as f64 * 100.0) / s.samples as f64;
+    info!(
+        "call_limiter dir={dir}{stream_id} limited={}/{} ({:.1}%) \
+         gr_min={} peak_out={}",
         s.limited_samples,
         s.samples,
         limited_pct,
         fmt_db(s.gr_min.unwrap_or(1.0)),
-        s.clipped_samples,
+        fmt_dbfs(linear_to_dbfs(f64::from(s.peak_out))),
     );
 }
 
