@@ -7,8 +7,9 @@
 //! meta.json); fixed dimensions are literal:
 //!   sample_embed  [256,  8]
 //!   W_ir/iz/in    [H, 136]  GRU input weights; split at load time into
-//!                            embed-half [H, 8] and cond-half [H, 128]
-//!                            for per-frame cond precomputation.
+//!                            embed-half [H, 8] (folded with sample_embed
+//!                            into a per-code table) and cond-half
+//!                            [H, 128] (applied once per frame).
 //!   W_hr/hz/hn    [H,   H]  GRU hidden weights (r, z, n gates)
 //!   b_ir/iz/in    [H]       GRU input biases
 //!   b_hr/hz/hn    [H]       GRU hidden biases
@@ -115,37 +116,36 @@ pub(crate) fn sample_logits(logits: &[f32], temperature: f32, rng: &mut Rng) -> 
     logits.len() - 1
 }
 
-/// All GRU weight matrices and bias vectors, loaded from a flat-binary
-/// weight directory.  `hidden` is read from `meta.json` and may be
-/// 256, 128, or 96 depending on the model variant.
+/// GRU gates in PyTorch order; fused gate vectors and matrices stack
+/// one `hidden`-sized block per gate in this order.
+const GATES: usize = 3;
+
+/// GRU and dual-FC weights, loaded from a flat-binary weight directory
+/// and re-arranged for the step kernel.  `hidden` is read from
+/// `meta.json` and may be 256, 128, or 96 depending on the model variant.
 ///
-/// Weight matrices are stored as column-major `faer::Mat<f32>` (re-laid-out
-/// from row-major on-disk; shape is unchanged); SIMD dispatch is handled by faer.
+/// The three gates are fused: gate-stacked tensors hold r, z, n blocks
+/// of `hidden` rows each, so one GEMV per step covers all gates.
+/// Weight matrices are column-major `faer::Mat<f32>` (re-laid-out from
+/// row-major on disk; shape is unchanged); SIMD dispatch is handled by faer.
 pub(crate) struct GruWeights {
     /// GRU hidden dimension for this model variant.
     pub(crate) hidden: usize,
     /// Dual-FC hidden dimension (may differ from `hidden`).
     pub(crate) dual_fc_hidden: usize,
-    /// [256, 8] µ-law embedding lookup table.
-    sample_embed: Box<[[f32; EMBED_DIM]; MU_CHANNELS]>,
-    /// [H, 8] embed-half of GRU input weights for r, z, n gates.
-    w_ir_e: Mat<f32>,
-    w_iz_e: Mat<f32>,
-    w_in_e: Mat<f32>,
-    /// [H, 128] cond-half of GRU input weights for r, z, n gates.
-    w_ir_c: Mat<f32>,
-    w_iz_c: Mat<f32>,
-    w_in_c: Mat<f32>,
-    /// [H, H] GRU hidden weights for r, z, n gates.
-    w_hr: Mat<f32>,
-    w_hz: Mat<f32>,
-    w_hn: Mat<f32>,
-    /// [H] GRU biases: input and hidden, for r, z, n.
-    b_ir: Box<[f32]>,
-    b_iz: Box<[f32]>,
-    b_in: Box<[f32]>,
-    b_hr: Box<[f32]>,
-    b_hz: Box<[f32]>,
+    /// [256, 3H] row-major: embed-half input weights applied to
+    /// `sample_embed[mu]`, per µ-law code.  Replaces the per-step embed
+    /// GEMVs with a row lookup.
+    embed_proj: Box<[f32]>,
+    /// [3H, 128] cond-half of the GRU input weights.
+    w_ic: Mat<f32>,
+    /// [3H] input biases with the r and z hidden biases folded in:
+    /// b_ir + b_hr, b_iz + b_hz, b_in.  b_hn stays separate (it sits
+    /// inside `r * (...)`).
+    b_gate: Box<[f32]>,
+    /// [3H, H] GRU hidden weights.
+    w_h: Mat<f32>,
+    /// [H] n-gate hidden bias.
     b_hn: Box<[f32]>,
     /// [FC, H] dual-FC layer 1; [256, FC] dual-FC layer 2.
     fc1_weight: Mat<f32>,
@@ -158,87 +158,104 @@ pub(crate) struct GruWeights {
 impl GruWeights {
     pub(crate) fn load(dir: &Path) -> Result<Self, VocoderError> {
         let (hidden, dual_fc_hidden) = read_meta(dir)?;
-        let (w_ir_e, w_ir_c) = load_input_matrix_split(dir, "W_ir.bin", hidden)?;
-        let (w_iz_e, w_iz_c) = load_input_matrix_split(dir, "W_iz.bin", hidden)?;
-        let (w_in_e, w_in_c) = load_input_matrix_split(dir, "W_in.bin", hidden)?;
+        let w_i = ["W_ir.bin", "W_iz.bin", "W_in.bin"]
+            .iter()
+            .map(|name| load_f32s(dir, name, hidden * INPUT))
+            .collect::<Result<Vec<_>, _>>()?;
+        let w_h = ["W_hr.bin", "W_hz.bin", "W_hn.bin"]
+            .iter()
+            .map(|name| load_f32s(dir, name, hidden * hidden))
+            .collect::<Result<Vec<_>, _>>()?;
+        let b_i = ["b_ir.bin", "b_iz.bin", "b_in.bin"]
+            .iter()
+            .map(|name| load_f32s(dir, name, hidden))
+            .collect::<Result<Vec<_>, _>>()?;
+        let b_hr = load_f32s(dir, "b_hr.bin", hidden)?;
+        let b_hz = load_f32s(dir, "b_hz.bin", hidden)?;
+        let b_hn = load_f32s(dir, "b_hn.bin", hidden)?;
+        let sample_embed = load_f32s(dir, "sample_embed.bin", MU_CHANNELS * EMBED_DIM)?;
+
+        let gate_rows = GATES * hidden;
+        // Element (row, col) of a gate-stacked row-major [3H, cols] source.
+        let stacked = |m: &[Vec<f32>], cols: usize, row: usize, col: usize| {
+            m[row / hidden][(row % hidden) * cols + col]
+        };
+        let embed_proj = sample_embed
+            .as_chunks::<EMBED_DIM>()
+            .0
+            .iter()
+            .flat_map(|e| {
+                let w_i = &w_i;
+                (0..gate_rows).map(move |row| {
+                    e.iter()
+                        .enumerate()
+                        .map(|(j, &v)| stacked(w_i, INPUT, row, j) * v)
+                        .sum::<f32>()
+                })
+            })
+            .collect();
+        let hidden_bias = [&b_hr[..], &b_hz[..]];
+        let b_gate = (0..gate_rows)
+            .map(|row| {
+                let (gate, i) = (row / hidden, row % hidden);
+                b_i[gate][i] + hidden_bias.get(gate).map_or(0.0, |b| b[i])
+            })
+            .collect();
         Ok(Self {
             hidden,
             dual_fc_hidden,
-            sample_embed: load_embed(dir, "sample_embed.bin")?,
-            w_ir_e,
-            w_ir_c,
-            w_iz_e,
-            w_iz_c,
-            w_in_e,
-            w_in_c,
-            w_hr: load_matrix_faer(dir, "W_hr.bin", hidden, hidden)?,
-            w_hz: load_matrix_faer(dir, "W_hz.bin", hidden, hidden)?,
-            w_hn: load_matrix_faer(dir, "W_hn.bin", hidden, hidden)?,
-            b_ir: load_bias(dir, "b_ir.bin", hidden)?,
-            b_iz: load_bias(dir, "b_iz.bin", hidden)?,
-            b_in: load_bias(dir, "b_in.bin", hidden)?,
-            b_hr: load_bias(dir, "b_hr.bin", hidden)?,
-            b_hz: load_bias(dir, "b_hz.bin", hidden)?,
-            b_hn: load_bias(dir, "b_hn.bin", hidden)?,
+            embed_proj,
+            w_ic: Mat::from_fn(gate_rows, COND_DIM, |row, j| {
+                stacked(&w_i, INPUT, row, EMBED_DIM + j)
+            }),
+            b_gate,
+            w_h: Mat::from_fn(gate_rows, hidden, |row, j| stacked(&w_h, hidden, row, j)),
+            b_hn: b_hn.into_boxed_slice(),
             fc1_weight: load_matrix_faer(dir, "fc1_weight.bin", dual_fc_hidden, hidden)?,
-            fc1_bias: load_bias(dir, "fc1_bias.bin", dual_fc_hidden)?,
+            fc1_bias: load_f32s(dir, "fc1_bias.bin", dual_fc_hidden)?.into_boxed_slice(),
             fc2_weight: load_matrix_faer(dir, "fc2_weight.bin", MU_CHANNELS, dual_fc_hidden)?,
-            fc2_bias: load_bias(dir, "fc2_bias.bin", MU_CHANNELS)?,
+            fc2_bias: load_f32s(dir, "fc2_bias.bin", MU_CHANNELS)?.into_boxed_slice(),
         })
     }
 }
 
 /// Pre-allocated scratch buffers for the GRU frame decode pipeline.
-/// `precompute_cond` fills the `cond_w*` slots once per frame; `gru_step`
+/// `precompute_cond` fills `cond_gate` once per frame; `gru_step`
 /// reuses the remaining slots for all 160 steps within the frame.
 pub(crate) struct GruWorkspace {
-    /// Precomputed W_i{r,z,n}_c @ cond for the current frame (H each).
-    /// Filled by `precompute_cond`; valid for all 160 steps of the frame.
-    cond_wr: Box<[f32]>,
-    cond_wz: Box<[f32]>,
-    cond_wn: Box<[f32]>,
-    wr_x: Box<[f32]>,   // hidden
-    whr_h: Box<[f32]>,  // hidden
-    r: Box<[f32]>,      // hidden
-    wz_x: Box<[f32]>,   // hidden
-    whz_h: Box<[f32]>,  // hidden
-    z: Box<[f32]>,      // hidden
-    wn_x: Box<[f32]>,   // hidden
-    whn_h: Box<[f32]>,  // hidden
-    n: Box<[f32]>,      // hidden
-    a: Box<[f32]>,      // dual_fc_hidden
-    logits: Box<[f32]>, // MU_CHANNELS
+    /// [3H] W_ic @ cond + b_gate for the current frame.
+    cond_gate: Box<[f32]>,
+    /// [3H] W_h @ h for the current step.
+    hidden_gate: Box<[f32]>,
+    /// [3H] gate pre-activations, then r and z activations in place.
+    gate: Box<[f32]>,
+    /// [FC] dual-FC layer 1 activations.
+    a: Box<[f32]>,
+    /// [256] output logits.
+    logits: Box<[f32]>,
 }
 
 impl GruWorkspace {
     fn new(hidden: usize, dual_fc_hidden: usize) -> Self {
-        let h = || vec![0f32; hidden].into_boxed_slice();
+        let gates = || vec![0f32; GATES * hidden].into_boxed_slice();
         Self {
-            cond_wr: h(),
-            cond_wz: h(),
-            cond_wn: h(),
-            wr_x: h(),
-            whr_h: h(),
-            r: h(),
-            wz_x: h(),
-            whz_h: h(),
-            z: h(),
-            wn_x: h(),
-            whn_h: h(),
-            n: h(),
+            cond_gate: gates(),
+            hidden_gate: gates(),
+            gate: gates(),
             a: vec![0f32; dual_fc_hidden].into_boxed_slice(),
             logits: vec![0f32; MU_CHANNELS].into_boxed_slice(),
         }
     }
 }
 
-/// Precompute the cond contributions to all three GRU input gates.
-/// Must be called once per frame before the `gru_step` loop, whenever
-/// `cond` changes.  Results are cached in `s.cond_wr/wz/wn`.
+/// Precompute the cond contributions (plus folded biases) to all three
+/// GRU input gates.  Must be called once per frame before the
+/// `gru_step` loop, whenever `cond` changes.
 pub(crate) fn precompute_cond(cond: &[f32], w: &GruWeights, s: &mut GruWorkspace) {
-    faer_gemv(&w.w_ir_c, cond, &mut s.cond_wr);
-    faer_gemv(&w.w_iz_c, cond, &mut s.cond_wz);
-    faer_gemv(&w.w_in_c, cond, &mut s.cond_wn);
+    faer_gemv(&w.w_ic, cond, &mut s.cond_gate);
+    for (v, &b) in s.cond_gate.iter_mut().zip(w.b_gate.iter()) {
+        *v += b;
+    }
 }
 
 /// GRU + FC step: given the previous µ-law code and hidden state,
@@ -254,36 +271,31 @@ pub(crate) fn precompute_cond(cond: &[f32], w: &GruWeights, s: &mut GruWorkspace
 ///   a  = tanh(fc1 @ h' + fc1_bias)
 ///   next_mu = argmax(fc2 @ a + fc2_bias)
 ///
-/// x = concat(embed[prev_mu], cond); the cond part is precomputed
-/// by `precompute_cond`; only the 8-element embed part is computed here.
+/// x = concat(embed[prev_mu], cond); the cond part (with biases) comes
+/// from `precompute_cond`, the embed part from the `embed_proj` table.
 pub(crate) fn gru_step(prev_mu: u8, h: &mut [f32], w: &GruWeights, s: &mut GruWorkspace) -> u8 {
     let hidden = w.hidden;
-    let embed = &w.sample_embed[usize::from(prev_mu)];
+    let gate_rows = GATES * hidden;
+    let mu = usize::from(prev_mu);
+    let embed_gate = &w.embed_proj[mu * gate_rows..(mu + 1) * gate_rows];
 
-    // r gate: W_ir_e @ embed + cond_wr (precomputed) + b_ir + W_hr @ h + b_hr
-    faer_gemv(&w.w_ir_e, embed, &mut s.wr_x);
-    faer_gemv(&w.w_hr, h, &mut s.whr_h);
-    for i in 0..hidden {
-        s.r[i] = sigmoid(s.wr_x[i] + s.cond_wr[i] + w.b_ir[i] + s.whr_h[i] + w.b_hr[i]);
+    faer_gemv(&w.w_h, h, &mut s.hidden_gate);
+    for ((g, &c), &e) in s.gate.iter_mut().zip(s.cond_gate.iter()).zip(embed_gate) {
+        *g = c + e;
     }
 
-    // z gate
-    faer_gemv(&w.w_iz_e, embed, &mut s.wz_x);
-    faer_gemv(&w.w_hz, h, &mut s.whz_h);
-    for i in 0..hidden {
-        s.z[i] = sigmoid(s.wz_x[i] + s.cond_wz[i] + w.b_iz[i] + s.whz_h[i] + w.b_hz[i]);
+    // r, z = sigmoid(x-part + h-part), in place.
+    let (rz, n_x) = s.gate.split_at_mut(2 * hidden);
+    let (rz_h, n_h) = s.hidden_gate.split_at(2 * hidden);
+    for (g, &v) in rz.iter_mut().zip(rz_h) {
+        *g = sigmoid(*g + v);
     }
+    let (r, z) = rz.split_at(hidden);
 
-    // n gate
-    faer_gemv(&w.w_in_e, embed, &mut s.wn_x);
-    faer_gemv(&w.w_hn, h, &mut s.whn_h);
-    for i in 0..hidden {
-        s.n[i] = (s.wn_x[i] + s.cond_wn[i] + w.b_in[i] + s.r[i] * (s.whn_h[i] + w.b_hn[i])).tanh();
-    }
-
-    // h' = (1 - z) * n + z * h  (written back into h in-place)
-    for ((h_i, &z_i), &n_i) in h.iter_mut().zip(s.z.iter()).zip(s.n.iter()) {
-        *h_i = (1.0 - z_i) * n_i + z_i * *h_i;
+    // n = tanh(x-part + r * (h-part + b_hn)); h' = (1 - z) * n + z * h
+    for (i, h_i) in h.iter_mut().enumerate() {
+        let n = (n_x[i] + r[i] * (n_h[i] + w.b_hn[i])).tanh();
+        *h_i = (1.0 - z[i]) * n + z[i] * *h_i;
     }
 
     // dual FC: a = tanh(fc1 @ h' + fc1_bias)
@@ -587,86 +599,8 @@ fn le_f32(b: &[u8; 4]) -> f32 {
     f32::from_le_bytes(*b)
 }
 
-/// Load a [MU_CHANNELS × EMBED_DIM] lookup table from a raw f32 LE binary file.
-fn load_embed(
-    dir: &Path,
-    name: &str,
-) -> Result<Box<[[f32; EMBED_DIM]; MU_CHANNELS]>, VocoderError> {
-    let path = dir.join(name);
-    let bytes = std::fs::read(&path)
-        .map_err(|e| VocoderError::Init(format!("read {}: {e}", path.display())))?;
-    let expected = MU_CHANNELS * EMBED_DIM * 4;
-    if bytes.len() != expected {
-        return Err(VocoderError::Init(format!(
-            "{}: expected {expected} bytes, got {}",
-            name,
-            bytes.len()
-        )));
-    }
-    let mut mat = Box::new([[0f32; EMBED_DIM]; MU_CHANNELS]);
-    for (row, row_bytes) in mat
-        .iter_mut()
-        .zip(bytes.as_chunks::<{ EMBED_DIM * 4 }>().0.iter())
-    {
-        for (v, chunk) in row.iter_mut().zip(row_bytes.as_chunks::<4>().0.iter()) {
-            *v = le_f32(chunk);
-        }
-    }
-    Ok(mat)
-}
-
-/// Read a [nrows × INPUT] weight file and split it into embed [nrows × EMBED_DIM]
-/// and cond [nrows × COND_DIM] halves (columns 0..8 and 8..136 respectively).
-/// Both halves are stored column-major for faer GEMV.
-fn load_input_matrix_split(
-    dir: &Path,
-    name: &str,
-    nrows: usize,
-) -> Result<(Mat<f32>, Mat<f32>), VocoderError> {
-    let path = dir.join(name);
-    let bytes = std::fs::read(&path)
-        .map_err(|e| VocoderError::Init(format!("read {}: {e}", path.display())))?;
-    let expected = nrows * INPUT * 4;
-    if bytes.len() != expected {
-        return Err(VocoderError::Init(format!(
-            "{}: expected {expected} bytes, got {}",
-            name,
-            bytes.len()
-        )));
-    }
-    let floats: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(le_f32).collect();
-    let embed = Mat::<f32>::from_fn(nrows, EMBED_DIM, |i, j| floats[i * INPUT + j]);
-    let cond = Mat::<f32>::from_fn(nrows, COND_DIM, |i, j| floats[i * INPUT + EMBED_DIM + j]);
-    Ok((embed, cond))
-}
-
-/// Load a [nrows × ncols] weight matrix from a row-major f32 LE binary file
-/// into a column-major `faer::Mat<f32>`.  The layout conversion (not a
-/// mathematical transpose) lets faer's GEMV kernel access columns contiguously.
-fn load_matrix_faer(
-    dir: &Path,
-    name: &str,
-    nrows: usize,
-    ncols: usize,
-) -> Result<Mat<f32>, VocoderError> {
-    let path = dir.join(name);
-    let bytes = std::fs::read(&path)
-        .map_err(|e| VocoderError::Init(format!("read {}: {e}", path.display())))?;
-    let expected = nrows * ncols * 4;
-    if bytes.len() != expected {
-        return Err(VocoderError::Init(format!(
-            "{}: expected {expected} bytes, got {}",
-            name,
-            bytes.len()
-        )));
-    }
-    let floats: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(le_f32).collect();
-    let mat = Mat::<f32>::from_fn(nrows, ncols, |i, j| floats[i * ncols + j]);
-    Ok(mat)
-}
-
-/// Load a bias vector of `len` f32 values from a raw f32 LE binary file.
-fn load_bias(dir: &Path, name: &str, len: usize) -> Result<Box<[f32]>, VocoderError> {
+/// Load `len` f32 values from a raw f32 LE binary file.
+fn load_f32s(dir: &Path, name: &str, len: usize) -> Result<Vec<f32>, VocoderError> {
     let path = dir.join(name);
     let bytes = std::fs::read(&path)
         .map_err(|e| VocoderError::Init(format!("read {}: {e}", path.display())))?;
@@ -678,8 +612,22 @@ fn load_bias(dir: &Path, name: &str, len: usize) -> Result<Box<[f32]>, VocoderEr
             bytes.len()
         )));
     }
-    let v: Box<[f32]> = bytes.as_chunks::<4>().0.iter().map(le_f32).collect();
-    Ok(v)
+    Ok(bytes.as_chunks::<4>().0.iter().map(le_f32).collect())
+}
+
+/// Load a [nrows × ncols] weight matrix from a row-major f32 LE binary file
+/// into a column-major `faer::Mat<f32>`.  The layout conversion (not a
+/// mathematical transpose) lets faer's GEMV kernel access columns contiguously.
+fn load_matrix_faer(
+    dir: &Path,
+    name: &str,
+    nrows: usize,
+    ncols: usize,
+) -> Result<Mat<f32>, VocoderError> {
+    let floats = load_f32s(dir, name, nrows * ncols)?;
+    Ok(Mat::<f32>::from_fn(nrows, ncols, |i, j| {
+        floats[i * ncols + j]
+    }))
 }
 
 /// Parse `meta.json` from the weights directory, validate fixed dimensions,
