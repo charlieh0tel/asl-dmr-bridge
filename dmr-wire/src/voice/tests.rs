@@ -1305,7 +1305,7 @@ struct Rig {
     audio_out: mpsc::Receiver<AudioFrame>,
     dmrd_out: DmrdOutReceiver,
     cancel: CancellationToken,
-    handle: tokio::task::JoinHandle<()>,
+    handle: tokio::task::JoinHandle<Result<(), VocoderFailed>>,
 }
 
 impl Rig {
@@ -1682,6 +1682,19 @@ async fn vocoder_panic_cancels_voice_task() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vocoder_panic_makes_voice_task_fail() {
+    let rig = Rig::start_with(with_encoder(PanickingEncoder), test_voice_config());
+    for _ in 0..FRAMES_PER_BURST {
+        rig.audio_in.send(voice_audio()).await.unwrap();
+    }
+    let result = tokio::time::timeout(Duration::from_secs(1), rig.handle)
+        .await
+        .expect("voice_task exits")
+        .unwrap();
+    assert!(result.is_err(), "codec panic must surface as an error exit");
+}
+
 /// Per-call stall of `SlowDecoder` / `StuckFlushDecoder`.
 const CODEC_STALL: Duration = Duration::from_millis(100);
 
@@ -1741,7 +1754,8 @@ async fn integration_cancel_flushes_rx_tail_before_unkey() {
     tokio::time::timeout(Duration::from_secs(1), rig.handle)
         .await
         .expect("voice_task exits")
-        .unwrap();
+        .unwrap()
+        .expect("clean exit");
     assert_tail_precedes_unkey(&mut rig.audio_out, 0x61);
 }
 
@@ -1779,7 +1793,8 @@ async fn cancel_flush_bounded_by_shutdown_drain() {
     tokio::time::timeout(CODEC_STALL * 10, rig.handle)
         .await
         .expect("stuck flush must not outlast shutdown_drain")
-        .unwrap();
+        .unwrap()
+        .expect("clean exit");
     assert!(t0.elapsed() >= CODEC_STALL, "budget not honored");
     // Tail abandoned, unkey still sent.
     let tail = drain_with_idle_timeout(&mut rig.audio_out).await;

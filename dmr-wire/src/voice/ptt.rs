@@ -200,6 +200,10 @@ pub(crate) struct PttMachine {
     /// codec call seeing cancel), then return `Cancelled`.  `OnceLock`, not `Cell`: handler futures borrow
     /// `&self` across awaits and must stay `Send`.
     shutdown_deadline: OnceLock<Instant>,
+    /// Set once by `fatal_vocoder`; `voice_task` reports it as an
+    /// error so the process exits non-zero.  `OnceLock` for the same
+    /// `&self` + `Send` reason as `shutdown_deadline`.
+    codec_failure: OnceLock<String>,
     audio_tx: mpsc::Sender<AudioFrame>,
     /// Single ordered DMRD queue to the network; see `outbound`.
     dmrd_out: DmrdOutSender,
@@ -267,6 +271,7 @@ impl PttMachine {
             config,
             codec: CodecThread::spawn(vocoder),
             shutdown_deadline: OnceLock::new(),
+            codec_failure: OnceLock::new(),
             audio_tx,
             dmrd_out,
             metadata_tx,
@@ -376,10 +381,16 @@ impl PttMachine {
     /// the task so `voice_task` exits via `on_shutdown` and peers see
     /// a clean call-end before the supervisor restarts us.
     fn fatal_vocoder(&self, what: &str) {
+        let _ = self.codec_failure.set(what.to_owned());
         if !self.cancel.is_cancelled() {
             tracing::error!("vocoder unusable: {what}; cancelling voice_task");
             self.cancel.cancel();
         }
+    }
+
+    /// Why the codec became unusable, if it did.
+    pub(crate) fn codec_failure(&self) -> Option<&str> {
+        self.codec_failure.get().map(String::as_str)
     }
 
     /// End of the post-cancel codec budget; fixed on first call.

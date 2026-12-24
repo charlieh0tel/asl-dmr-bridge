@@ -266,11 +266,16 @@ pub struct PttPolicy {
 
 // --- Main task ---
 
-/// Infallible by design: all exit paths are graceful (cancel, channel
-/// close).  Per-frame errors (decode, send) are logged and the loop
-/// continues.  Kept as an ordinary `async fn` returning `()` so the
-/// `dmr` module has no dependency on `anyhow`; main.rs wraps it as
-/// one of the bridge's spawned branch tasks.
+/// The codec became unusable (a codec call panicked); `voice_task`
+/// still shut down cleanly, but the process should exit non-zero.
+#[derive(Debug, thiserror::Error)]
+#[error("vocoder unusable: {0}")]
+pub struct VocoderFailed(String);
+
+/// All exit paths are graceful (cancel, channel close) and run
+/// `on_shutdown`.  Per-frame errors (decode, send) are logged and the
+/// loop continues.  Returns `Err` only if the codec died, so the
+/// supervisor sees a failure rather than a clean exit.
 #[expect(
     clippy::too_many_arguments,
     reason = "voice_task is the bridge's central wiring point: 4 channel ends + optional callsign lookup + vocoder + config + cancel; refactoring into a struct adds indirection without simplifying any single call site."
@@ -289,7 +294,7 @@ pub async fn voice_task(
     diagnostics: PttDiagnostics,
     policy: PttPolicy,
     cancel: CancellationToken,
-) {
+) -> Result<(), VocoderFailed> {
     let mut m = ptt::PttMachine::new(
         config,
         diagnostics,
@@ -332,6 +337,10 @@ pub async fn voice_task(
         }
     }
     m.on_shutdown().await;
+    match m.codec_failure() {
+        Some(what) => Err(VocoderFailed(what.to_owned())),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
