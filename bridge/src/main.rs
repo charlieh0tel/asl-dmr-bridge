@@ -9,6 +9,7 @@ mod usrp;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,6 +60,13 @@ use dmr_subscriber::Subscribers;
 use dsp::agc::Agc;
 use dsp::agc::AgcParams;
 use dsp::limiter::Limiter;
+
+/// sysexits.h `EX_CONFIG`: config-file load/validation error.  The
+/// systemd unit lists it in `RestartPreventExitStatus=`.
+const EX_CONFIG: u8 = 78;
+
+/// Any other error: generic failure, restarted by systemd.
+const EX_FAILURE: u8 = 1;
 
 const PASSWORD_ENV: &str = "BRANDMEISTER_PASSWORD";
 const API_KEY_ENV: &str = "BRANDMEISTER_API_KEY";
@@ -366,13 +374,34 @@ fn build_direction_agc(cfg: &config::AgcConfig, direction: &str) -> Option<Agc> 
     }
 }
 
-fn main() -> anyhow::Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+/// Exit status for a fatal error: `EX_CONFIG` for config errors (a
+/// restart can't fix them), `EX_FAILURE` otherwise.
+fn exit_status(error: &anyhow::Error) -> u8 {
+    if error.is::<config::ConfigError>() {
+        EX_CONFIG
+    } else {
+        EX_FAILURE
+    }
+}
+
+fn main() -> ExitCode {
+    let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?;
-    let result = runtime.block_on(async_main());
-    runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
-    result
+        .build()
+        .map_err(anyhow::Error::from)
+        .and_then(|runtime| {
+            let result = runtime.block_on(async_main());
+            runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+            result
+        });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // Same format `main() -> anyhow::Result` printed.
+            eprintln!("Error: {error:?}");
+            ExitCode::from(exit_status(&error))
+        }
+    }
 }
 
 async fn async_main() -> anyhow::Result<()> {
@@ -745,8 +774,20 @@ mod tests {
 
     use tokio_util::sync::CancellationToken;
 
+    use super::EX_CONFIG;
+    use super::EX_FAILURE;
+    use super::config::ConfigError;
+    use super::exit_status;
     use super::join_branches;
     use super::spawn_branch;
+
+    #[test]
+    fn config_errors_exit_ex_config() {
+        let error = anyhow::Error::from(ConfigError::PasswordMissing);
+        assert_eq!(exit_status(&error), EX_CONFIG);
+        assert_eq!(exit_status(&error.context("loading config")), EX_CONFIG);
+        assert_eq!(exit_status(&anyhow::anyhow!("transient")), EX_FAILURE);
+    }
 
     #[tokio::test]
     async fn branch_error_cancels_siblings_and_reports_first_in_order() {
