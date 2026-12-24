@@ -43,8 +43,14 @@ ASL3 (Asterisk)
         +-------- [ptt] ---------------------+
 ```
 
-All components run concurrently via tokio tasks communicating over
-`tokio::sync::mpsc` channels.
+All components run concurrently as separate tokio tasks (USRP rx,
+USRP tx, Homebrew session, voice_task, stats, timers) communicating
+over `tokio::sync::mpsc` channels.  `main` spawns each branch with
+`spawn_branch`: any branch exiting (Ok, Err or panic) trips the shared
+cancel token, the siblings shut down through their cancel-aware
+paths, and `join_branches` reports the first error in branch order
+(a panic is re-raised after all branches finish).  The codec runs on
+its own OS thread (see "Vocoder runs on its own thread" below).
 
 ---
 
@@ -391,7 +397,11 @@ or terminator (if Tx) so the peer sees a graceful end.  The
 consumers (Homebrew session, USRP tx) do not exit on cancel: they
 keep forwarding, unpaced, until voice_task drops its senders or
 `SHUTDOWN_DRAIN` elapses, so the terminator and unkey actually
-reach the wire.
+reach the wire.  Codec calls keep running after cancel for the same
+budget (`VoiceConfig::shutdown_drain`), so the final partial TX burst,
+the encoder tail and the RX decoder tail go out before the
+terminator / unkey; past the budget they return `Cancelled` and the
+terminator / unkey are sent without them.
 
 `voice_task` is an infallible `async fn` that dispatches events
 (on_dmrd / on_usrp / on_timeout / on_shutdown) to the PttMachine.
@@ -432,13 +442,17 @@ not reuse an existing repeater or subscriber radio ID.
 **AMBE vocoder mode.** For ThumbDV/AMBEserver, AMBE+2 for DMR requires
 specific RATEP configuration (3600x2450).
 
-**Vocoder is half-duplex, head-of-line.** One DV3000 chip serves both
-directions.  `voice_task` takes the vocoder's `Arc<Mutex<...>>` lock
-inside `spawn_blocking` for every encode/decode.  A stuck chip (or a
-serial read that hits `SERIAL_TIMEOUT=2s`) blocks BOTH ingress
-(DMR->FM) and egress (FM->DMR) for the duration.  Acceptable under
-a well-behaved chip; if the chip wedges repeatedly, audio on both
-paths drops.
+**Vocoder runs on its own thread; half-duplex, head-of-line.** One
+DV3000 chip serves both directions.  The `Codec` is owned by a
+dedicated OS thread (`dmr-wire/src/voice/codec_thread.rs`);
+`voice_task` posts each encode / decode / flush / reset as a job on a
+FIFO and awaits a oneshot reply, so calls stay strictly ordered with
+no lock and never block a tokio worker.  A stuck chip (or a serial
+read that hits `SERIAL_TIMEOUT=2s`) still stalls `voice_task` --
+BOTH ingress (DMR->FM) and egress (FM->DMR) -- for the duration, but
+USRP pacing, USRP receive and the Homebrew keepalive keep running
+in their own tasks.  A panicking codec call kills the thread; the
+next call sees it gone and cancels the bridge (`fatal_vocoder`).
 
 **`try_send` drop warnings are problem sentinels, not noise.** The
 logs in `dmr-wire/src/voice/ptt.rs` ("audio tx channel full,
@@ -479,11 +493,11 @@ The class policies are enforced on the producer side:
   homebrew side queues control frames rather than dropping them,
   which costs a little memory but never corrupts call semantics.
 
-**Shutdown can wait up to SERIAL_TIMEOUT on an in-flight vocoder
-call.** Cancel fires via `CancellationToken`; `spawn_blocking` keeps
-running until its blocking read returns.  Tokio main's
-`shutdown_timeout` caps the wait, but individual tasks may observe
-2s latency before exit during an active call.
+**Shutdown abandons codec work past SHUTDOWN_DRAIN.** A codec call in
+flight at cancel (or issued by on_shutdown) is awaited until the
+post-cancel budget expires, then voice_task stops waiting and sends
+the terminator / unkey without it.  The codec thread is detached: a
+backend still blocked in I/O at process exit is simply torn down.
 
 **Considered and rejected dependencies.**
 - `hmac`: BM uses plain SHA256, not HMAC.
