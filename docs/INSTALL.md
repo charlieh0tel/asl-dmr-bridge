@@ -39,8 +39,10 @@ install; an admin's `systemctl disable` survives upgrades.
 `ambeserver.service` is never enabled by the package: set `SERIAL` in
 `/etc/default/ambeserver`, then `systemctl enable --now ambeserver`.
 
-Both units give up after 5 failed starts in 5 minutes (and at once on
-a usage error, exit 2, e.g. `SERIAL` unset).  After fixing the cause,
+Both units retry failed starts forever (bridge every 10 s, ambeserver
+every 5 s), so an unattended node recovers from missing hardware or
+network on its own.  They stop at once on errors a restart can't fix:
+a usage error (exit 2, e.g. `SERIAL` unset).  After fixing the cause,
 `systemctl restart` the unit.
 
 Three ONNX encoder models ship under `/usr/share/asl-dmr-bridge/models/`:
