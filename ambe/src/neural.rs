@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Instant;
 
 use tracing::debug;
@@ -18,12 +19,12 @@ use tracing::info;
 use tract_onnx::pb;
 use tract_onnx::prelude::Framework;
 use tract_onnx::prelude::InferenceModelExt;
+use tract_onnx::prelude::IntoRunnable;
 use tract_onnx::prelude::IntoTensor;
-use tract_onnx::prelude::SimpleState;
 use tract_onnx::prelude::TValue;
 use tract_onnx::prelude::Tensor;
-use tract_onnx::prelude::TypedModel;
 use tract_onnx::prelude::TypedRunnableModel;
+use tract_onnx::prelude::TypedSimpleState;
 use tract_onnx::prelude::tract_ndarray;
 use tract_onnx::prelude::tvec;
 
@@ -130,7 +131,7 @@ pub(crate) struct NeuralMeta {
 }
 
 pub(crate) struct NeuralEncoder {
-    plan: TypedRunnableModel<TypedModel>,
+    plan: Arc<TypedRunnableModel>,
     meta: NeuralMeta,
     /// Buffer cap = warm-up threshold.  Once `samples` first
     /// fills to this length, every subsequent call produces real
@@ -241,7 +242,8 @@ impl NeuralEncoder {
         let mut vq = VqRow::default();
         for (field_idx, field) in FIELDS_DMR_3600X2450.iter().enumerate() {
             let logits = outputs[field_idx]
-                .as_slice::<f32>()
+                .try_as_plain_ram()
+                .and_then(|v| v.as_slice::<f32>())
                 .map_err(|e| VocoderError::Encode(format!("{}: {e}", field.name)))?;
             if logits.len() != usize::from(field.vq_size) {
                 return Err(VocoderError::Encode(format!(
@@ -599,7 +601,7 @@ pub(crate) fn window_tensor(window: &Window) -> Tensor {
 /// Run the step model once with silence inputs and return the number of
 /// µ-law samples it produces per call (1 for step-1, 16 for step-16, etc.).
 fn probe_step_stride(
-    plan: &TypedRunnableModel<TypedModel>,
+    plan: &Arc<TypedRunnableModel>,
     mu_silence: i64,
     hidden: usize,
 ) -> Result<usize, VocoderError> {
@@ -610,7 +612,8 @@ fn probe_step_stride(
         .run(tvec![mu.into(), cond.into(), h.into()])
         .map_err(|e| init_err(format!("step model probe: {e}")))?;
     let stride = out[0]
-        .as_slice::<i64>()
+        .try_as_plain_ram()
+        .and_then(|v| v.as_slice::<i64>())
         .map_err(|e| init_err(format!("step model probe output: {e}")))?
         .len();
     if stride == 0 {
@@ -643,12 +646,15 @@ pub(crate) struct NeuralDecoder {
     /// Frame conditioning model.
     /// v6: inputs bits_window [1,5,9] int64; output cond [1,128] float32.
     /// v8+: also requires voiced_flag [1] int64 as a second input.
-    frame_plan: TypedRunnableModel<TypedModel>,
+    frame_plan: Arc<TypedRunnableModel>,
     /// Per-sample autoregressive step model.
     /// Inputs: prev_mu [1] int64, cond [1,COND_DIM] float32, h_in [1,1,H] float32.
     /// v6 outputs: next_mu [step_stride] int64, h_out [1,1,H] float32.
     /// v8 outputs: next_mu [1] int64, h_out [1,1,H] float32, logits [1,256] float32.
-    step_plan: TypedRunnableModel<TypedModel>,
+    /// Held as one run state for the decoder's lifetime
+    /// (`SimplePlan::run` builds a fresh one per call).  The model is
+    /// stateless: the GRU state travels in h_in/h_out.
+    step_state: TypedSimpleState,
     /// Samples produced per step model call (1 for step-1, 16 for step-16, etc.).
     step_stride: usize,
     /// Cumulative wall-time spent in the frame model (ns).
@@ -746,9 +752,13 @@ impl NeuralDecoder {
             "neural decoder step model loaded"
         );
 
+        let step_state = step_plan
+            .spawn()
+            .map_err(|e| init_err(format!("step state: {e}")))?;
+
         Ok(Self {
             frame_plan,
-            step_plan,
+            step_state,
             step_stride,
             frame_ns: 0,
             step_ns: 0,
@@ -800,31 +810,30 @@ impl NeuralDecoder {
             .ok_or_else(|| VocoderError::Decode("frame model returned no outputs".into()))?;
 
         // Run step model PCM_SAMPLES/step_stride times to produce one PCM
-        // frame.  One run state for the frame (`SimplePlan::run` builds a
-        // fresh one per call; it is not `Send`, so it can't live in
-        // `self`).  h_out feeds the next step's h_in as-is; `self.h` is
+        // frame.  h_out feeds the next step's h_in as-is; `self.h` is
         // synced once per frame.
         let mut prev_mu = self.prev_mu;
         let mut out = [0i16; PCM_SAMPLES];
         let t_step = Instant::now();
         let use_sampling = self.step_has_logits && self.sample_temperature > 0.0;
-        let mut step_state = SimpleState::new(&self.step_plan)
-            .map_err(|e| VocoderError::Decode(format!("step state: {e}")))?;
         let mut h_in: TValue = self.h.clone().into_tensor().into();
         for chunk in out.chunks_exact_mut(self.step_stride) {
             let mu_tensor = tract_ndarray::arr1(&[prev_mu]).into_tensor();
-            let step_out = step_state
+            let step_out = self
+                .step_state
                 .run(tvec![mu_tensor.into(), cond_val.clone(), h_in])
                 .map_err(|e| VocoderError::Decode(format!("step inference: {e}")))?;
 
             let next_mu: i64 = if use_sampling {
                 let logits = step_out[2]
-                    .as_slice::<f32>()
+                    .try_as_plain_ram()
+                    .and_then(|v| v.as_slice::<f32>())
                     .map_err(|e| VocoderError::Decode(format!("logits: {e}")))?;
                 crate::gru::sample_logits(logits, self.sample_temperature, &mut self.rng) as i64
             } else {
                 let mu_slice = step_out[0]
-                    .as_slice::<i64>()
+                    .try_as_plain_ram()
+                    .and_then(|v| v.as_slice::<i64>())
                     .map_err(|e| VocoderError::Decode(format!("mu_out: {e}")))?;
                 *mu_slice.last().expect("mu_slice non-empty")
             };
@@ -838,7 +847,8 @@ impl NeuralDecoder {
                 .ok_or_else(|| VocoderError::Decode("step model returned no h_out".into()))?;
         }
         let h_slice = h_in
-            .as_slice::<f32>()
+            .try_as_plain_ram()
+            .and_then(|v| v.as_slice::<f32>())
             .map_err(|e| VocoderError::Decode(format!("h_out: {e}")))?;
         let h = self.h.as_slice_mut().expect("h contiguous");
         if h_slice.len() != h.len() {
