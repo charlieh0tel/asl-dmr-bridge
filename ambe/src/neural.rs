@@ -28,11 +28,13 @@ use tract_onnx::prelude::tvec;
 use crate::Decoder;
 use crate::DecoderTimingUs;
 use crate::Encoder;
-use crate::SILENCE_FRAME;
 use crate::VocoderError;
 use crate::VqRow;
+use crate::gru::B0_ERASURE;
+use crate::gru::B0_SILENCE;
 use crate::gru::B0_SPECIAL_MIN;
 use crate::gru::COND_DIM;
+use crate::gru::SPEECH_VOICED_FLAG;
 use crate::gru::read_meta;
 use crate::gru::silence_pcm;
 use crate::gru::ulaw_decode;
@@ -379,55 +381,189 @@ fn chip_bits_to_vq(chip: &[u8; RAW_BYTES]) -> VqRow {
 /// Frames of left and of right context around the decoder's target.
 const CONTEXT_SIDE: usize = 2;
 
+/// Consecutive lost frames concealed by repeating the last good row
+/// before muting.  mbelib's limit: `mbe_processAmbe2450Dataf`
+/// synthesizes while `repeat <= 3`, then outputs silence.
+const MAX_REPEATS: u8 = 3;
+
+/// Samples over which output gain moves to a new frame's gain (5 ms
+/// at 8 kHz): long enough not to click, short enough to keep onsets.
+const GAIN_RAMP_SAMPLES: usize = 40;
+
+/// Full output gain: a received speech frame.
+const UNITY_GAIN: f32 = 1.0;
+/// No output: a special or muted frame.
+const MUTE_GAIN: f32 = 0.0;
+
+/// What `SILENCE_FRAME` decodes to: b0 = silence, other fields 0.
+pub(crate) const SILENCE_ROW: VqRow = [B0_SILENCE, 0, 0, 0, 0, 0, 0, 0, 0];
+
 /// Decoder model input: 2 past rows, the target, 2 future rows.
 pub(crate) type Window = [VqRow; 2 * CONTEXT_SIDE + 1];
 
+/// Output gain of the `n`-th consecutive repeat (1..=MAX_REPEATS):
+/// steps down linearly toward the mute that follows.
+fn repeat_gain(n: u8) -> f32 {
+    UNITY_GAIN - f32::from(n) / f32::from(MAX_REPEATS + 1)
+}
+
+/// One queued row and the output gain to render it at.
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    row: VqRow,
+    gain: f32,
+}
+
+impl Slot {
+    /// Special rows (silence, tone) always render muted.
+    fn new(row: VqRow, gain: f32) -> Self {
+        let gain = if row[0] >= B0_SPECIAL_MIN {
+            MUTE_GAIN
+        } else {
+            gain
+        };
+        Self { row, gain }
+    }
+}
+
+/// The next frame to decode: its model input window and output gain.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Target {
+    pub(crate) window: Window,
+    pub(crate) gain: f32,
+}
+
 /// Sliding 5-frame symmetric context window shared by the neural
-/// decoders.  Targets lag input by `CONTEXT_SIDE` frames; the left
-/// edge of a stream replicates the target.
+/// decoders, with frame-loss concealment.  Targets lag input by
+/// `CONTEXT_SIDE` frames; the left edge of a stream replicates the
+/// target.
 #[derive(Default)]
 pub(crate) struct ContextWindow {
     /// Received rows not yet decoded; the front is the next target.
-    pending: VecDeque<VqRow>,
+    pending: VecDeque<Slot>,
     /// Up to `CONTEXT_SIDE` most recently decoded rows, oldest first.
     history: VecDeque<VqRow>,
+    /// Last row received intact; repeated to conceal losses.
+    last_good: Option<VqRow>,
+    /// Consecutive lost rows so far.
+    repeats: u8,
 }
 
 impl ContextWindow {
-    /// Queue `row`; return the next target's window once its
-    /// right context has arrived.
-    pub(crate) fn push(&mut self, row: VqRow) -> Option<Window> {
-        self.pending.push_back(row);
+    /// Queue a received row (`None`: lost, or a FEC erasure); return
+    /// the next target once its right context has arrived.
+    pub(crate) fn push(&mut self, row: Option<VqRow>) -> Option<Target> {
+        let slot = self.conceal(row);
+        self.pending.push_back(slot);
         (self.pending.len() > CONTEXT_SIDE).then(|| self.advance())
     }
 
-    /// End of stream: windows for every still-pending target, right
+    /// End of stream: targets for every still-pending row, right
     /// context padded with silence.  Leaves the window empty.
-    pub(crate) fn drain(&mut self) -> Vec<Window> {
+    pub(crate) fn drain(&mut self) -> Vec<Target> {
         let targets = self.pending.len();
-        let silence = frame_to_vq(&SILENCE_FRAME);
-        self.pending
-            .extend(std::iter::repeat_n(silence, CONTEXT_SIDE));
-        let windows = (0..targets).map(|_| self.advance()).collect();
+        self.pending.extend(std::iter::repeat_n(
+            Slot::new(SILENCE_ROW, MUTE_GAIN),
+            CONTEXT_SIDE,
+        ));
+        let drained = (0..targets).map(|_| self.advance()).collect();
         self.clear();
-        windows
+        drained
     }
 
     pub(crate) fn clear(&mut self) {
-        self.pending.clear();
-        self.history.clear();
+        *self = Self::default();
     }
 
-    fn advance(&mut self) -> Window {
+    /// Stand in for a lost row: repeat the last good row at falling
+    /// gain for up to `MAX_REPEATS` frames, then mute with the
+    /// silence row.  An explicit erasure code (b0 120-123) counts as
+    /// lost.
+    fn conceal(&mut self, row: Option<VqRow>) -> Slot {
+        if let Some(row) = row.filter(|r| !B0_ERASURE.contains(&r[0])) {
+            self.last_good = Some(row);
+            self.repeats = 0;
+            return Slot::new(row, UNITY_GAIN);
+        }
+        self.repeats = self.repeats.saturating_add(1);
+        match self.last_good {
+            Some(row) if self.repeats <= MAX_REPEATS => Slot::new(row, repeat_gain(self.repeats)),
+            _ => Slot::new(SILENCE_ROW, MUTE_GAIN),
+        }
+    }
+
+    fn advance(&mut self) -> Target {
         let target = self.pending.pop_front().expect("caller checked pending");
-        let past_m2 = self.history.front().copied().unwrap_or(target);
-        let past_m1 = self.history.back().copied().unwrap_or(target);
-        let window = [past_m2, past_m1, target, self.pending[0], self.pending[1]];
-        self.history.push_back(target);
+        let past_m2 = self.history.front().copied().unwrap_or(target.row);
+        let past_m1 = self.history.back().copied().unwrap_or(target.row);
+        let window = [
+            past_m2,
+            past_m1,
+            target.row,
+            self.pending[0].row,
+            self.pending[1].row,
+        ];
+        self.history.push_back(target.row);
         if self.history.len() > CONTEXT_SIDE {
             self.history.pop_front();
         }
-        window
+        Target {
+            window,
+            gain: target.gain,
+        }
+    }
+}
+
+/// Output gain across one frame: linear from `from` to `to` over the
+/// first `GAIN_RAMP_SAMPLES`, then held at `to`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Ramp {
+    from: f32,
+    to: f32,
+}
+
+impl Ramp {
+    pub(crate) fn apply(self, pcm: &mut PcmFrame) {
+        if self.from == UNITY_GAIN && self.to == UNITY_GAIN {
+            return;
+        }
+        for (i, s) in pcm.iter_mut().enumerate() {
+            let t = ((i + 1) as f32 / GAIN_RAMP_SAMPLES as f32).min(1.0);
+            let gain = self.from + (self.to - self.from) * t;
+            *s = (f32::from(*s) * gain).round() as i16;
+        }
+    }
+}
+
+/// Output gain across frames, so concealment fades, mutes and
+/// special frames ramp instead of switching hard (clicks).
+#[derive(Default)]
+pub(crate) struct GainEnvelope {
+    /// Gain at the end of the last frame rendered; starts muted so a
+    /// stream ramps in.
+    gain: f32,
+    /// Window of the last target synthesized; synthesized once more
+    /// to fade out when a muted target follows sound.
+    last_window: Option<Window>,
+}
+
+impl GainEnvelope {
+    /// The window to synthesize for `target` and the ramp to apply to
+    /// it, or `None` when the output is silent.
+    pub(crate) fn plan(&mut self, target: &Target) -> Option<(Window, Ramp)> {
+        let ramp = Ramp {
+            from: self.gain,
+            to: target.gain,
+        };
+        self.gain = target.gain;
+        if target.gain > MUTE_GAIN {
+            self.last_window = Some(target.window);
+            return Some((target.window, ramp));
+        }
+        if ramp.from > MUTE_GAIN {
+            return self.last_window.map(|window| (window, ramp));
+        }
+        None
     }
 }
 
@@ -501,6 +637,7 @@ pub(crate) struct NeuralDecoder {
     /// Number of frames that have been timed.
     frames_timed: u64,
     window: ContextWindow,
+    envelope: GainEnvelope,
     prev_mu: i64,
     /// GRU hidden state [1, 1, H]; H read from meta.json at load time.
     h: tract_ndarray::Array3<f32>,
@@ -596,6 +733,7 @@ impl NeuralDecoder {
             step_ns: 0,
             frames_timed: 0,
             window: ContextWindow::default(),
+            envelope: GainEnvelope::default(),
             prev_mu: mu_silence,
             h: tract_ndarray::Array3::zeros((1, 1, hidden)),
             mu_silence,
@@ -607,20 +745,25 @@ impl NeuralDecoder {
         })
     }
 
-    fn run_frame(&mut self, window: &Window) -> Result<PcmFrame, VocoderError> {
-        // Special frames (b0 >= 120): erasure, silence, tone.  Bypass the step
-        // model and return silence; h is preserved so the model recovers on speech.
-        if window[2][0] >= B0_SPECIAL_MIN {
+    /// Render one decode target: synthesize at the envelope's gain,
+    /// or emit silence once muted.  `h` is preserved across mutes so
+    /// the model recovers on speech.
+    fn render(&mut self, target: &Target) -> Result<PcmFrame, VocoderError> {
+        let Some((window, ramp)) = self.envelope.plan(target) else {
             self.prev_mu = self.mu_silence;
             return Ok(silence_pcm(self.out_db));
-        }
+        };
+        let mut pcm = self.synthesize(&window)?;
+        ramp.apply(&mut pcm);
+        Ok(pcm)
+    }
 
+    fn synthesize(&mut self, window: &Window) -> Result<PcmFrame, VocoderError> {
         // Run frame model once to get conditioning vector.
         let bits_tensor = window_tensor(window);
         let t_frame = Instant::now();
         let frame_out = if self.requires_voiced_flag {
-            let voiced: i64 = if window[2][0] < B0_SPECIAL_MIN { 1 } else { 0 };
-            let vf_tensor = tract_ndarray::arr1(&[voiced]).into_tensor();
+            let vf_tensor = tract_ndarray::arr1(&[SPEECH_VOICED_FLAG]).into_tensor();
             self.frame_plan
                 .run(tvec![bits_tensor.into(), vf_tensor.into()])
                 .map_err(|e| VocoderError::Decode(format!("frame inference: {e}")))?
@@ -687,22 +830,20 @@ impl NeuralDecoder {
 
 impl Decoder for NeuralDecoder {
     fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
-        match self.window.push(
-            ambe.and_then(received_row)
-                .unwrap_or_else(|| frame_to_vq(&SILENCE_FRAME)),
-        ) {
-            Some(window) => self.run_frame(&window),
+        match self.window.push(ambe.and_then(received_row)) {
+            Some(target) => self.render(&target),
             None => Ok(SILENCE_PCM),
         }
     }
 
     fn flush(&mut self) -> Result<Vec<PcmFrame>, VocoderError> {
-        let windows = self.window.drain();
-        windows.iter().map(|w| self.run_frame(w)).collect()
+        let targets = self.window.drain();
+        targets.iter().map(|t| self.render(t)).collect()
     }
 
     fn reset(&mut self) {
         self.window.clear();
+        self.envelope = GainEnvelope::default();
         self.prev_mu = self.mu_silence;
         self.h.fill(0.0);
     }
@@ -940,35 +1081,221 @@ mod tests {
 
     #[test]
     fn frame_to_vq_silence_frame() {
-        // b0 = 124 (0b1111100) occupies bits [0..6] of the 49-bit AMBE-D
-        // word in MSB-first order.  b1..b8 should be 0.
-        let vq = frame_to_vq(&crate::SILENCE_FRAME);
-        assert_eq!(vq[0], 124, "b0");
-        for (i, &v) in vq[1..].iter().enumerate() {
-            assert_eq!(v, 0, "b{}", i + 1);
-        }
+        assert_eq!(frame_to_vq(&crate::SILENCE_FRAME), SILENCE_ROW);
+    }
+
+    /// Speech-class row (b0 below the special range).
+    fn row(v: u16) -> VqRow {
+        [v; 9]
+    }
+
+    /// Push `rows`, then drain: every target, in order.
+    fn targets(rows: &[Option<VqRow>]) -> Vec<Target> {
+        let mut w = ContextWindow::default();
+        let mut out: Vec<Target> = rows.iter().filter_map(|&r| w.push(r)).collect();
+        out.extend(w.drain());
+        out
     }
 
     #[test]
     fn context_window_drain_pads_with_silence() {
-        let row = |v: u16| [v; 9];
-        let silence = frame_to_vq(&SILENCE_FRAME);
         let mut w = ContextWindow::default();
-        assert!(w.push(row(1)).is_none());
-        assert!(w.push(row(2)).is_none());
+        assert!(w.push(Some(row(1))).is_none());
+        assert!(w.push(Some(row(2))).is_none());
         assert_eq!(
-            w.push(row(3)),
+            w.push(Some(row(3))).map(|t| t.window),
             Some([row(1), row(1), row(1), row(2), row(3)])
         );
+        let windows: Vec<Window> = w.drain().into_iter().map(|t| t.window).collect();
         assert_eq!(
-            w.drain(),
+            windows,
             vec![
-                [row(1), row(1), row(2), row(3), silence],
-                [row(1), row(2), row(3), silence, silence],
+                [row(1), row(1), row(2), row(3), SILENCE_ROW],
+                [row(1), row(2), row(3), SILENCE_ROW, SILENCE_ROW],
             ]
         );
         assert!(w.drain().is_empty());
-        assert!(w.push(row(4)).is_none(), "drain must empty the window");
+        assert!(
+            w.push(Some(row(4))).is_none(),
+            "drain must empty the window"
+        );
+    }
+
+    #[test]
+    fn lost_rows_repeat_with_falling_gain_then_mute() {
+        let mut rows = vec![Some(row(1))];
+        rows.extend(std::iter::repeat_n(None, usize::from(MAX_REPEATS) + 1));
+        rows.push(Some(row(2)));
+        let got: Vec<(u16, f32)> = targets(&rows)
+            .iter()
+            .map(|t| (t.window[CONTEXT_SIDE][0], t.gain))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, UNITY_GAIN),
+                (1, repeat_gain(1)),
+                (1, repeat_gain(2)),
+                (1, repeat_gain(3)),
+                (B0_SILENCE, MUTE_GAIN),
+                (2, UNITY_GAIN),
+            ]
+        );
+        assert!(repeat_gain(1) < UNITY_GAIN && repeat_gain(MAX_REPEATS) > MUTE_GAIN);
+    }
+
+    #[test]
+    fn erasure_code_conceals_like_a_lost_row() {
+        let mut erasure = row(0);
+        erasure[0] = *B0_ERASURE.start();
+        let got = targets(&[Some(row(1)), Some(erasure)]);
+        assert_eq!(got[1].window[CONTEXT_SIDE], row(1));
+        assert_eq!(got[1].gain, repeat_gain(1));
+    }
+
+    #[test]
+    fn loss_before_any_good_row_is_silent() {
+        let got = targets(&[None]);
+        assert_eq!(got[0].window[CONTEXT_SIDE], SILENCE_ROW);
+        assert_eq!(got[0].gain, MUTE_GAIN);
+    }
+
+    #[test]
+    fn special_rows_render_muted() {
+        let got = targets(&[Some(row(1)), Some(SILENCE_ROW)]);
+        assert_eq!(got[1].gain, MUTE_GAIN);
+    }
+
+    #[test]
+    fn envelope_ramps_in_fades_out_then_mutes() {
+        let speech = Target {
+            window: [row(1); 5],
+            gain: UNITY_GAIN,
+        };
+        let muted = Target {
+            window: [SILENCE_ROW; 5],
+            gain: MUTE_GAIN,
+        };
+        let mut e = GainEnvelope::default();
+        let ramp = |from, to| Ramp { from, to };
+        assert_eq!(
+            e.plan(&speech),
+            Some((speech.window, ramp(MUTE_GAIN, UNITY_GAIN)))
+        );
+        assert_eq!(
+            e.plan(&speech),
+            Some((speech.window, ramp(UNITY_GAIN, UNITY_GAIN)))
+        );
+        // Muted target after sound: the last sound fades out.
+        assert_eq!(
+            e.plan(&muted),
+            Some((speech.window, ramp(UNITY_GAIN, MUTE_GAIN)))
+        );
+        assert_eq!(e.plan(&muted), None);
+    }
+
+    #[test]
+    fn ramp_is_continuous() {
+        const LEVEL: i16 = 1000;
+        let mut pcm = [LEVEL; PCM_SAMPLES];
+        Ramp {
+            from: UNITY_GAIN,
+            to: MUTE_GAIN,
+        }
+        .apply(&mut pcm);
+        let step_max = i32::from(LEVEL) / GAIN_RAMP_SAMPLES as i32 + 1;
+        assert!(i32::from(LEVEL - pcm[0]) <= step_max);
+        for pair in pcm.windows(2) {
+            assert!(i32::from(pair[0] - pair[1]).abs() <= step_max);
+        }
+        assert!(pcm[GAIN_RAMP_SAMPLES - 1..].iter().all(|&s| s == 0));
+
+        let mut unity = [LEVEL; PCM_SAMPLES];
+        Ramp {
+            from: UNITY_GAIN,
+            to: UNITY_GAIN,
+        }
+        .apply(&mut unity);
+        assert_eq!(unity, [LEVEL; PCM_SAMPLES]);
+    }
+
+    /// Native GRU decoder on the bundled v8 weights, argmax sampling
+    /// so output is deterministic.
+    fn gru_decoder() -> crate::gru::NativeGruDecoder {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = manifest.join("../models/decoder-h128-v8-weights");
+        crate::gru::NativeGruDecoder::open(&dir.join("decoder_frame.onnx"), &dir, 0.0)
+            .expect("open GRU decoder")
+    }
+
+    /// `n` consecutive chip-captured speech frames (FEC-clean, b0
+    /// below the special range).
+    fn speech_frames(n: usize) -> Vec<AmbeFrame> {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let path = manifest.join("tests/fixtures/channel_coding/utt000.coded72");
+        let bytes = std::fs::read(&path).expect("read speech fixture");
+        let frames = bytes.as_chunks::<{ dmr_types::AMBE_FRAME_SIZE }>().0;
+        let is_speech = |f: &AmbeFrame| received_row(f).is_some_and(|r| r[0] < B0_SPECIAL_MIN);
+        frames
+            .windows(n)
+            .find(|run| run.iter().all(is_speech))
+            .expect("fixture has a speech run")
+            .to_vec()
+    }
+
+    fn rms(pcm: &PcmFrame) -> f64 {
+        (pcm.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / pcm.len() as f64).sqrt()
+    }
+
+    /// Decode `frames` then flush; return the output per target
+    /// (dropping the lookahead fill).
+    fn decode_targets(frames: &[Option<AmbeFrame>]) -> Vec<PcmFrame> {
+        let mut decoder = gru_decoder();
+        let mut out: Vec<PcmFrame> = frames
+            .iter()
+            .map(|f| decoder.decode(f.as_ref()).expect("decode"))
+            .collect();
+        out.extend(decoder.flush().expect("flush"));
+        out.split_off(CONTEXT_SIDE)
+    }
+
+    #[test]
+    fn lost_frames_repeat_then_fade_to_silence() {
+        const SPEECH: usize = 8;
+        let mut frames: Vec<Option<AmbeFrame>> =
+            speech_frames(SPEECH).into_iter().map(Some).collect();
+        frames.extend(std::iter::repeat_n(None, usize::from(MAX_REPEATS) + 2));
+        let out = decode_targets(&frames);
+        let repeats = &out[SPEECH..SPEECH + usize::from(MAX_REPEATS)];
+        assert!(rms(&out[SPEECH - 1]) > 0.0);
+        assert!(
+            repeats.iter().all(|p| rms(p) > 0.0),
+            "repeats must not mute"
+        );
+        assert!(
+            rms(&repeats[repeats.len() - 1]) < rms(&repeats[0]),
+            "consecutive repeats must fade"
+        );
+        let fade = &out[SPEECH + usize::from(MAX_REPEATS)];
+        assert!(fade[..GAIN_RAMP_SAMPLES - 1].iter().any(|&s| s != 0));
+        assert!(fade[GAIN_RAMP_SAMPLES - 1..].iter().all(|&s| s == 0));
+        assert_eq!(out[SPEECH + usize::from(MAX_REPEATS) + 1], SILENCE_PCM);
+    }
+
+    #[test]
+    fn special_frame_after_speech_fades_instead_of_cutting() {
+        const SPEECH: usize = 6;
+        let mut frames: Vec<Option<AmbeFrame>> =
+            speech_frames(SPEECH).into_iter().map(Some).collect();
+        frames.extend([Some(*crate::SILENCE_FRAME); 2]);
+        let out = decode_targets(&frames);
+        let fade = &out[SPEECH];
+        assert!(
+            fade[..GAIN_RAMP_SAMPLES - 1].iter().any(|&s| s != 0),
+            "speech must ramp down, not cut to zero"
+        );
+        assert!(fade[GAIN_RAMP_SAMPLES - 1..].iter().all(|&s| s == 0));
+        assert_eq!(out[SPEECH + 1], SILENCE_PCM);
     }
 
     #[test]

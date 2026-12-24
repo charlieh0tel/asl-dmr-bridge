@@ -17,6 +17,7 @@
 //!   fc2_weight    [256, FC] dual-FC layer 2 weight (output always 256)
 //!   fc2_bias      [256]
 
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Instant;
 
@@ -37,12 +38,12 @@ use tract_onnx::prelude::tvec;
 
 use crate::Decoder;
 use crate::DecoderTimingUs;
-use crate::SILENCE_FRAME;
 use crate::VocoderError;
 use crate::neural::ContextWindow;
+use crate::neural::GainEnvelope;
 use crate::neural::SILENCE_PCM;
+use crate::neural::Target;
 use crate::neural::Window;
-use crate::neural::frame_to_vq;
 use crate::neural::received_row;
 use crate::neural::window_tensor;
 use dmr_types::AmbeFrame;
@@ -55,9 +56,19 @@ const MU_CHANNELS: usize = 256;
 const EMBED_DIM: usize = 8;
 pub(crate) const COND_DIM: usize = 128;
 pub(crate) const MU_SILENCE: u8 = 128;
-// AMBE+2 b0 values >= 120 are special frames (erasure 120-123, silence 124,
-// tone 125-127).  All bypass the GRU and output PCM silence.
+// AMBE+2 b0 values >= 120 are special frames (mbelib
+// `mbe_decodeAmbe2450Parms`): erasure 120-123, silence 124-125, tone
+// 126-127.  Erasures are concealed like lost frames; silence and tone
+// render as (ramped) silence -- the decoders do not synthesize tones.
 pub(crate) const B0_SPECIAL_MIN: u16 = 120;
+pub(crate) const B0_ERASURE: RangeInclusive<u16> = B0_SPECIAL_MIN..=123;
+pub(crate) const B0_SILENCE: u16 = 124;
+// `voiced_flag` input for v8+ frame models.  Only speech targets
+// (b0 < B0_SPECIAL_MIN) reach synthesis, so this is the only value
+// fed.  TODO: confirm against nambe training whether the flag means
+// "not a special frame" (as here) or per-frame voicing; if the
+// latter, derive it from the target row instead.
+pub(crate) const SPEECH_VOICED_FLAG: i64 = 1;
 // Log frame+step split when total exceeds this threshold (one 8 kHz frame = 20 ms).
 const DECODE_SLOW_THRESHOLD_US: u128 = 20_000;
 
@@ -356,6 +367,7 @@ pub(crate) struct NativeGruDecoder {
     /// Frames timed.
     frames_timed: u64,
     window: ContextWindow,
+    envelope: GainEnvelope,
     prev_mu: u8,
     h: Box<[f32]>,
     scratch: GruWorkspace,
@@ -439,6 +451,7 @@ impl NativeGruDecoder {
             step_ns: 0,
             frames_timed: 0,
             window: ContextWindow::default(),
+            envelope: GainEnvelope::default(),
             prev_mu: MU_SILENCE,
             h: vec![0.0; hidden].into_boxed_slice(),
             out_db: dsp::dB::UNITY,
@@ -448,21 +461,26 @@ impl NativeGruDecoder {
         })
     }
 
-    fn run_frame(&mut self, window: &Window) -> Result<PcmFrame, VocoderError> {
-        // Special frames (b0 >= 120): erasure, silence, tone.  Bypass the GRU
-        // and return silence; h is preserved so the model recovers on speech.
-        if window[2][0] >= B0_SPECIAL_MIN {
+    /// Render one decode target: synthesize at the envelope's gain,
+    /// or emit silence once muted.  `h` is preserved across mutes so
+    /// the model recovers on speech.
+    fn render(&mut self, target: &Target) -> Result<PcmFrame, VocoderError> {
+        let Some((window, ramp)) = self.envelope.plan(target) else {
             self.prev_mu = MU_SILENCE;
             return Ok(silence_pcm(self.out_db));
-        }
+        };
+        let mut pcm = self.synthesize(&window)?;
+        ramp.apply(&mut pcm);
+        Ok(pcm)
+    }
 
+    fn synthesize(&mut self, window: &Window) -> Result<PcmFrame, VocoderError> {
         // Frame model: [1,5,9] (+ optional voiced_flag [1]) → cond [1,128]
         let bits_tensor = window_tensor(window);
 
         let t_frame = Instant::now();
         let frame_out = if self.requires_voiced_flag {
-            let voiced: i64 = if window[2][0] < B0_SPECIAL_MIN { 1 } else { 0 };
-            let vf_tensor = tract_ndarray::arr1(&[voiced]).into_tensor();
+            let vf_tensor = tract_ndarray::arr1(&[SPEECH_VOICED_FLAG]).into_tensor();
             self.frame_plan
                 .run(tvec![bits_tensor.into(), vf_tensor.into()])
                 .map_err(|e| VocoderError::Decode(format!("frame inference: {e}")))?
@@ -523,29 +541,26 @@ impl NativeGruDecoder {
 
 impl Decoder for NativeGruDecoder {
     fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
-        match self.window.push(
-            ambe.and_then(received_row)
-                .unwrap_or_else(|| frame_to_vq(&SILENCE_FRAME)),
-        ) {
-            Some(window) => self.run_frame(&window),
+        match self.window.push(ambe.and_then(received_row)) {
+            Some(target) => self.render(&target),
             None => Ok(SILENCE_PCM),
         }
     }
 
     fn flush(&mut self) -> Result<Vec<PcmFrame>, VocoderError> {
-        let windows = self.window.drain();
-        windows.iter().map(|w| self.run_frame(w)).collect()
+        let targets = self.window.drain();
+        targets.iter().map(|t| self.render(t)).collect()
     }
 
     fn reset(&mut self) {
         self.window.clear();
+        self.envelope = GainEnvelope::default();
         self.prev_mu = MU_SILENCE;
         self.h.fill(0.0);
     }
 
     fn warm_cache(&mut self) {
-        // b0=0 < B0_SPECIAL_MIN; run_frame executes the full step loop.
-        let _ = self.run_frame(&Window::default());
+        let _ = self.synthesize(&Window::default());
         self.reset();
     }
 

@@ -23,8 +23,9 @@ pub mod test_vectors;
 use dmr_types::AmbeFrame;
 use dmr_types::PcmFrame;
 
-/// Channel-coded AMBE+2 frame-repeat sentinel (`b0=124`, others 0):
-/// a valid silent frame for warm-up / hang padding.
+/// Channel-coded AMBE+2 silence frame (`b0=124`, others 0): a valid
+/// silent frame for warm-up / hang padding.  (b0 120-123 are erasure
+/// codes, 124-125 silence, 126-127 tone.)
 pub static SILENCE_FRAME: std::sync::LazyLock<AmbeFrame> = std::sync::LazyLock::new(|| {
     // 124 = 0b1111100, MSB-first into b0 positions [0,1,2,3,37,38,39].
     let mut ambe_d = [0u8; 49];
@@ -96,12 +97,16 @@ pub trait Encoder: Send {
 pub trait Decoder: Send {
     /// Decode one AMBE frame to PCM.  `Some(&ambe)` is a real
     /// received frame; `None` is a known-missing slot in the stream
-    /// (packet drop / erasure).  The chip and dynarmic backends
-    /// handle erasure by feeding the channel-coded frame-repeat
-    /// sentinel into the codec, so the predictor emits its prior
-    /// synthesized frame again; consecutive `None`s repeat that
-    /// frame.  Per-stream decoder state advances either way so the
-    /// next real frame isn't decoded against stale history.
+    /// (packet drop / erasure).  The chip backends send a
+    /// `LOST_FRAME` packet so the chip does a predictor frame
+    /// repeat; dynarmic feeds `SILENCE_FRAME` and the emulated
+    /// firmware repeats about 3 frames, then mutes.  The
+    /// neural decoders conceal a `None`, a FEC-uncorrectable frame,
+    /// or an erasure code the same way: repeat the last good frame
+    /// at falling gain for up to 3 frames, then mute; gain changes
+    /// and silence / tone frames ramp over 5 ms instead of
+    /// switching hard.  Per-stream decoder state advances either way
+    /// so the next real frame isn't decoded against stale history.
     ///
     /// Backends with lookahead return silence for the first frames
     /// of a stream and thereafter lag the input; `flush` drains the
