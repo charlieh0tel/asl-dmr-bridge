@@ -686,6 +686,7 @@ async fn async_main() -> anyhow::Result<()> {
             config.dmr.talkgroup.as_u32(),
             byte_swap,
             dmr_to_fm_chain,
+            config.usrp.tx_prefill_frames,
             config.diagnostics.pcm_record_dir.clone(),
             SHUTDOWN_DRAIN,
             cancel.clone(),

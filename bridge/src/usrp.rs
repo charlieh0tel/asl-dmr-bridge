@@ -169,9 +169,11 @@ pub(crate) async fn rx_task(
 /// Read `AudioFrame`s from the channel and send them as USRP packets,
 /// adding the wire-only fields (seq, talkgroup, FrameType) here.
 ///
-/// Voice frames (keyup with audio) are paced at `VOICE_FRAME_INTERVAL`;
-/// control frames (keyup transitions, unkey) fire immediately and
-/// reset the pacing anchor so the next voice frame starts fresh.
+/// Voice frames (keyup with audio) are paced at `VOICE_FRAME_INTERVAL`
+/// by a `Pacer` that holds each stream's first frame for
+/// `prefill_frames` intervals; control frames (keyup transitions,
+/// unkey) fire immediately and reset the pacer so the next voice
+/// frame starts a fresh stream.
 /// `metadata_rx` carries out-of-band `MetaEvent`s emitted by the
 /// voice task; `Call` is JSON-encoded and `Clear` becomes `"{}"`,
 /// both sent as USRP TEXT (frame_type=2) packets at call boundaries.
@@ -183,7 +185,7 @@ pub(crate) async fn rx_task(
 /// `drain_budget` elapses.
 #[expect(
     clippy::too_many_arguments,
-    reason = "tx_task is the bridge's USRP-out hub: socket + 2 channel ends + remote addr + tg + byte_swap + audio chain + record dir + drain budget + cancel; refactor when there's a clear grouping, not preemptively."
+    reason = "tx_task is the bridge's USRP-out hub: socket + 2 channel ends + remote addr + tg + byte_swap + audio chain + prefill + record dir + drain budget + cancel; refactor when there's a clear grouping, not preemptively."
 )]
 pub(crate) async fn tx_task(
     socket: Arc<UdpSocket>,
@@ -193,6 +195,7 @@ pub(crate) async fn tx_task(
     talkgroup: u32,
     byte_swap: bool,
     mut chain: Chain,
+    prefill_frames: u32,
     pcm_record_dir: Option<PathBuf>,
     drain_budget: Duration,
     cancel: tokio_util::sync::CancellationToken,
@@ -200,12 +203,7 @@ pub(crate) async fn tx_task(
     // USRP wire sequence counter; the FM peer treats it as a per-
     // packet monotonic counter for loss detection.
     let mut seq: u32 = 0;
-    // Scheduled emit time for the next voice frame.  None means the
-    // next voice frame fires immediately (start of stream, or right
-    // after a control frame).  Advanced by VOICE_FRAME_INTERVAL per
-    // voice emit so pacing is absolute -- scheduler wake-up jitter
-    // does not accumulate into drift.
-    let mut next_voice_send: Option<Instant> = None;
+    let mut pacer = Pacer::new(VOICE_FRAME_INTERVAL, prefill_frames);
     // Per-call accumulator + WAV on the post-AGC PCM (= what hits
     // the FM peer).  Resets and emits a summary on each unkey.
     let mut agc_out_levels = LevelAccumulator::default();
@@ -276,7 +274,7 @@ pub(crate) async fn tx_task(
 
                 let is_voice = audio.keyup && audio.samples.is_some();
                 if is_voice {
-                    let deadline = next_voice_send.unwrap_or_else(Instant::now);
+                    let deadline = pacer.schedule(Instant::now());
                     if Instant::now() < deadline {
                         // Cancel cuts pacing short: on shutdown the
                         // remaining frames and the unkey go out now.
@@ -286,11 +284,8 @@ pub(crate) async fn tx_task(
                             _ = sleep_until(deadline) => {}
                         }
                     }
-                    // Anchor on deadline (not now) so the pacing clock
-                    // doesn't drift forward when frames arrive late.
-                    next_voice_send = Some(deadline + VOICE_FRAME_INTERVAL);
                 } else {
-                    next_voice_send = None;
+                    pacer.reset();
                 }
 
                 // Reset the chain on unkey so each new call starts
@@ -363,6 +358,51 @@ pub(crate) async fn tx_task(
                 return Ok(());
             }
         }
+    }
+}
+
+/// Absolute-deadline pacer for one stream of voice frames.
+///
+/// Deadlines advance by `interval` from the previous deadline, not
+/// from the send time, so scheduler wake-up jitter does not accumulate
+/// into drift and a slightly late frame is made up by sending the next
+/// sooner.  The first frame of a stream waits `prefill` so the
+/// queue holds a cushion against burst jitter (DMR delivers 3 frames
+/// per 60 ms burst).  A frame more than one interval late (a stall)
+/// re-anchors the schedule at now instead of bursting the backlog out
+/// back-to-back.
+struct Pacer {
+    /// Spacing between voice frames.
+    interval: Duration,
+    /// Hold before a stream's first frame.
+    prefill: Duration,
+    /// Deadline for the next voice frame; `None` at stream start.
+    next: Option<Instant>,
+}
+
+impl Pacer {
+    fn new(interval: Duration, prefill_frames: u32) -> Self {
+        Self {
+            interval,
+            prefill: interval * prefill_frames,
+            next: None,
+        }
+    }
+
+    /// Send time for the next voice frame, given the current time.
+    fn schedule(&mut self, now: Instant) -> Instant {
+        let deadline = match self.next {
+            None => now + self.prefill,
+            Some(next) if now.saturating_duration_since(next) > self.interval => now,
+            Some(next) => next,
+        };
+        self.next = Some(deadline + self.interval);
+        deadline
+    }
+
+    /// End of stream: the next voice frame starts a new one.
+    fn reset(&mut self) {
+        self.next = None;
     }
 }
 
@@ -507,6 +547,87 @@ mod tests {
 
     /// `rx_task` idle-gap reset threshold for tests.
     const TEST_FM_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
+    /// `tx_task` prefill for tests.
+    const TEST_PREFILL_FRAMES: u32 = 2;
+
+    #[tokio::test(start_paused = true)]
+    async fn pacer_prefills_stream_start() {
+        let mut pacer = Pacer::new(VOICE_FRAME_INTERVAL, TEST_PREFILL_FRAMES);
+        let start = Instant::now();
+        let first = pacer.schedule(start);
+        assert_eq!(first, start + VOICE_FRAME_INTERVAL * TEST_PREFILL_FRAMES);
+        // A burst of frames arriving together goes out one interval
+        // apart after the prefill.
+        assert_eq!(pacer.schedule(start), first + VOICE_FRAME_INTERVAL);
+        assert_eq!(pacer.schedule(start), first + VOICE_FRAME_INTERVAL * 2);
+        // A control frame ends the stream; the next one prefills again.
+        pacer.reset();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let restart = Instant::now();
+        assert_eq!(
+            pacer.schedule(restart),
+            restart + VOICE_FRAME_INTERVAL * TEST_PREFILL_FRAMES
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pacer_absorbs_small_lateness_and_reanchors_after_stall() {
+        let mut pacer = Pacer::new(VOICE_FRAME_INTERVAL, 0);
+        let start = Instant::now();
+        assert_eq!(pacer.schedule(start), start);
+        // Half an interval late: keep the absolute schedule (send now,
+        // the next one catches up).
+        tokio::time::advance(VOICE_FRAME_INTERVAL + VOICE_FRAME_INTERVAL / 2).await;
+        assert_eq!(pacer.schedule(Instant::now()), start + VOICE_FRAME_INTERVAL);
+        // Stall: several intervals late.  Re-anchor at now rather than
+        // bursting the backlog back-to-back.
+        tokio::time::advance(VOICE_FRAME_INTERVAL * 5).await;
+        let resumed = Instant::now();
+        assert_eq!(pacer.schedule(resumed), resumed);
+        assert_eq!(pacer.schedule(resumed), resumed + VOICE_FRAME_INTERVAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tx_task_holds_first_frame_for_prefill() {
+        const TALKGROUP: u32 = 9;
+        const RECV_TIMEOUT: Duration = Duration::from_secs(5);
+
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioFrame>(1);
+        let (_metadata_tx, metadata_rx) = mpsc::channel::<MetaEvent>(1);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(tx_task(
+            socket,
+            audio_rx,
+            metadata_rx,
+            peer.local_addr().unwrap(),
+            TALKGROUP,
+            false,
+            Chain::new(Vec::new()),
+            TEST_PREFILL_FRAMES,
+            None,
+            RECV_TIMEOUT,
+            cancel.clone(),
+        ));
+        let sent = Instant::now();
+        audio_tx
+            .send(AudioFrame {
+                keyup: true,
+                samples: make_voice_frame().audio,
+                dmr_stream_id: None,
+            })
+            .await
+            .unwrap();
+        let mut buf = [0u8; PACKET_SIZE + RECV_SLACK];
+        tokio::time::timeout(RECV_TIMEOUT, peer.recv_from(&mut buf))
+            .await
+            .expect("voice frame never sent")
+            .unwrap();
+        assert!(sent.elapsed() >= VOICE_FRAME_INTERVAL * TEST_PREFILL_FRAMES);
+        drop(audio_tx);
+        task.await.unwrap().unwrap();
+    }
 
     fn make_voice_frame() -> Frame {
         let mut audio = [0i16; VOICE_SAMPLES];
@@ -729,6 +850,7 @@ mod tests {
                 TALKGROUP,
                 false,
                 Chain::new(Vec::new()),
+                TEST_PREFILL_FRAMES,
                 None,
                 RECV_TIMEOUT,
                 cancel,
@@ -864,6 +986,7 @@ mod tests {
             TALKGROUP,
             false,
             Chain::new(Vec::new()),
+            TEST_PREFILL_FRAMES,
             None,
             CODEC_BUDGET + crate::SHUTDOWN_DRAIN_MARGIN,
             cancel.clone(),

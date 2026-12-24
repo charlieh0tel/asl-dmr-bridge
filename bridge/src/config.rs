@@ -392,6 +392,16 @@ pub(crate) struct UsrpConfig {
     /// Swap audio sample bytes for cross-endian USRP peers.
     #[serde(default)]
     pub(crate) byte_swap: bool,
+    /// DMR->FM jitter cushion: 20 ms voice frames to hold at the start
+    /// of each stream before sending the first one.
+    #[serde(default = "default_tx_prefill_frames")]
+    pub(crate) tx_prefill_frames: u32,
+}
+
+/// Two frames (40 ms) ride out DMR's 3-frames-per-60-ms burst
+/// delivery plus typical network jitter.
+fn default_tx_prefill_frames() -> u32 {
+    2
 }
 
 /// Vocoder backend selection.

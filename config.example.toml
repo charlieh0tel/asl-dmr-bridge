@@ -49,6 +49,10 @@ remote_host = "127.0.0.1"
 remote_port = 34002
 # Swap audio sample bytes for cross-endian USRP peers.
 # byte_swap = false             # default
+# DMR->FM jitter cushion: 20 ms frames held at the start of each
+# stream before the first is sent (adds that much latency).  0 sends
+# the first frame immediately.
+# tx_prefill_frames = 2         # default
 
 
 # AMBE codec backend.
