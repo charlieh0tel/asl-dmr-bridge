@@ -147,12 +147,19 @@ keepalive_missed_limit = 3
 
 
 # Peak-tracking AGC, configured per direction.  Same field set on
-# both subsections; only the defaults differ.
+# both subsections; only the defaults differ.  `attack` / `release`
+# smooth the peak envelope; `gain_attack` / `gain_release` smooth the
+# gain toward target / envelope (the two cascade, so the effective
+# response is slower than either).  Gain freezes while short-term RMS
+# is under `noise_gate_dbfs` (reopens 3 dB above it).  An enabled AGC
+# always brings the [limiter] after it.
 [agc.dmr_to_fm]
 # enabled = false               # default
 # target_dbfs = -6.0            # default
 # attack = "10ms"               # default
 # release = "120ms"             # default
+# gain_attack = "10ms"          # default
+# gain_release = "120ms"        # default
 # max_gain_db = 18.0            # default
 # noise_gate_dbfs = -50.0       # default
 
@@ -163,6 +170,8 @@ keepalive_missed_limit = 3
 # target_dbfs = -3.0            # default
 # attack = "10ms"               # default
 # release = "120ms"             # default
+# gain_attack = "10ms"          # default
+# gain_release = "120ms"        # default
 # max_gain_db = 18.0            # default
 # noise_gate_dbfs = -50.0       # default
 
