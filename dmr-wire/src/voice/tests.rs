@@ -14,6 +14,7 @@ use crate::frame::extract_ambe;
 use ambe::Decoder;
 use ambe::Encoder;
 use dmr_events::CallDirection;
+use dmr_events::TerminationReason;
 use dmr_types::AMBE_FRAME_SIZE;
 use dmr_types::AmbeFrame;
 use dmr_types::ColorCode;
@@ -481,15 +482,16 @@ async fn shutdown_during_rxhang_does_not_double_clear() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rx_stream_change_emits_new_metadata() {
-    // Mid-Rx, a voice frame for a new stream_id triggers a fresh
-    // metadata emission so the consumer learns about the new
-    // talker.
+    // Mid-Rx, a voice frame for a new stream_id clears the old
+    // call's metadata, then emits fresh metadata so the consumer
+    // learns about the new talker.
     let (mut m, _audio_rx, _dmrd_out_rx, mut metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0x111)).await;
     let _first = expect_call(&mut metadata_rx);
     let mut second = voice_dmrd(0x222);
     second.src_id = SubscriberId::try_from(67890).unwrap();
     m.on_dmrd(&second).await;
+    assert!(matches!(metadata_rx.try_recv(), Ok(MetaEvent::Clear)));
     let meta = expect_call(&mut metadata_rx);
     assert_eq!(meta.dmr_id.as_u32(), 67890);
 }
@@ -728,6 +730,84 @@ async fn rx_stream_change_flushes_decoder_before_unkey() {
     let (mut m, mut audio_rx) = rx_with_tail().await;
     m.on_dmrd(&voice_dmrd(0x32)).await;
     assert_tail_precedes_unkey(&mut audio_rx, 0x31);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rx_new_stream_header_ends_old_call_first() {
+    // A header for a new stream mid-Rx ends the old call exactly like
+    // a stream change on voice: tail, unkey, CallEnd, then the new call.
+    let (audio_tx, mut audio_rx) = mpsc::channel(16);
+    let (dmrd_out, _dmrd_out_rx) = outbound::channel(16);
+    let (metadata_tx, mut metadata_rx) = mpsc::channel(16);
+    let (stats_tx, mut stats_rx) = mpsc::channel(64);
+    let mut m = PttMachine::new(
+        test_voice_config(),
+        PttDiagnostics::default(),
+        PttPolicy::default(),
+        Codec::split(Box::new(StubVocoder), Box::new(TailDecoder)),
+        audio_tx,
+        dmrd_out,
+        metadata_tx,
+        Some(stats_tx),
+        None,
+        CancellationToken::new(),
+    );
+    m.on_dmrd(&header_dmrd(0x31)).await;
+    m.on_dmrd(&voice_dmrd(0x31)).await;
+    let _ = expect_call(&mut metadata_rx);
+    m.on_dmrd(&header_dmrd(0x32)).await;
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x32));
+    assert_tail_precedes_unkey(&mut audio_rx, 0x31);
+    assert!(matches!(metadata_rx.try_recv(), Ok(MetaEvent::Clear)));
+    assert_eq!(expect_call(&mut metadata_rx).dmr_id.as_u32(), 12345);
+    let boundaries: Vec<_> = std::iter::from_fn(|| stats_rx.try_recv().ok())
+        .filter(|e| matches!(e, StatsEvent::CallStart { .. } | StatsEvent::CallEnd { .. }))
+        .collect();
+    assert!(
+        matches!(
+            boundaries[..],
+            [
+                StatsEvent::CallStart { .. },
+                StatsEvent::CallEnd {
+                    dir: CallDirection::DmrToFm,
+                    reason: TerminationReason::Normal,
+                },
+                StatsEvent::CallStart { .. },
+            ]
+        ),
+        "got {boundaries:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rx_gap_boundary_plays_out_decoder_tail() {
+    // A gap past GAP_BOUNDARY_PACKETS resets the decoder mid-stream;
+    // the pre-gap tail plays out first, with no unkey (same stream).
+    // rx_with_tail left last_seq = 0; continue in order.
+    const FIRST_SEQ: u8 = 1;
+    const BOUNDARY_GAP: u8 = 10;
+    let (mut m, mut audio_rx) = rx_with_tail().await;
+    m.on_dmrd(&Dmrd {
+        seq: FIRST_SEQ,
+        ..voice_dmrd(0x31)
+    })
+    .await;
+    let _ = std::iter::from_fn(|| audio_rx.try_recv().ok()).count();
+    m.on_dmrd(&Dmrd {
+        seq: FIRST_SEQ + BOUNDARY_GAP,
+        ..voice_dmrd(0x31)
+    })
+    .await;
+    let frames: Vec<_> = std::iter::from_fn(|| audio_rx.try_recv().ok()).collect();
+    assert_eq!(
+        frames.len(),
+        TAIL_FRAMES + FRAMES_PER_BURST,
+        "got {frames:?}"
+    );
+    assert!(frames.iter().all(|f| f.keyup), "no unkey mid-stream");
+    for f in &frames[..TAIL_FRAMES] {
+        assert!(f.samples.unwrap().iter().all(|&s| s == TAIL_SAMPLE));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

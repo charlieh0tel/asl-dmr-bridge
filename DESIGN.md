@@ -376,7 +376,11 @@ Half-duplex: RX and RxHang block TX; TX blocks RX.
 - DMRD terminator with matching stream_id: send the decoder's lookahead
   tail (`Decoder::flush`) as USRP voice, then USRP unkey, enter RxHang
   for configured `hang_time`.  Every RX end (terminator, stream timeout,
-  stream change, shutdown) flushes the same way before unkeying.
+  stream change on a header or voice burst, shutdown) goes through
+  `end_rx_call`: metadata Clear, call-end stats, decoder tail, unkey,
+  in that order, before any new call starts.
+- Seq gap past `GAP_BOUNDARY_PACKETS` within a stream: play out the
+  decoder tail (no unkey; same stream), then reset the decoder.
 - Ignored in Tx.
 
 **Stream timeout** (`on_timeout`): if `stream_timeout` elapses in Rx
