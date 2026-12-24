@@ -566,6 +566,11 @@ pub(crate) struct DmrConfig {
         default = "default_fm_idle_timeout"
     )]
     pub(crate) fm_idle_timeout: Duration,
+    #[serde(
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required",
+        default = "default_tx_lockout_max"
+    )]
+    pub(crate) tx_lockout_max: Duration,
 }
 
 /// Stuck-key safeguard for FM-side PTT that never releases: on
@@ -581,6 +586,15 @@ fn default_tx_timeout() -> Duration {
 /// that a lost unkey barely extends the over.
 fn default_fm_idle_timeout() -> Duration {
     Duration::from_millis(500)
+}
+
+/// Bound on a stuck-key TX lockout: a key still held this long after
+/// its call hit `tx_timeout` may start a new call, so a stuck key re-keys the
+/// network for at most `tx_timeout` per `tx_timeout + tx_lockout_max`
+/// (3 min of every 13 by default), while a source that never unkeys
+/// (e.g. a misbehaving USRP peer) isn't muted forever.
+fn default_tx_lockout_max() -> Duration {
+    Duration::from_secs(600)
 }
 
 /// DMR network selection.

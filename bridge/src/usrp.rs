@@ -958,6 +958,7 @@ mod tests {
             stream_timeout: Duration::from_secs(10),
             tx_timeout: Duration::from_secs(180),
             fm_idle_timeout: Duration::from_millis(500),
+            tx_lockout_max: Duration::from_secs(600),
             shutdown_drain: CODEC_BUDGET,
             repeater_id: dmr_types::DmrId::try_from(2).unwrap(),
             src_id: dmr_types::SubscriberId::try_from(2).unwrap(),

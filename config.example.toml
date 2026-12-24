@@ -113,6 +113,10 @@ stream_timeout = "5s"
 # (covers a lost USRP unkey); also clears a TX lockout once FM audio
 # has been absent this long.
 # fm_idle_timeout = "500ms"     # default
+# Max TX lockout while the FM side stays keyed; past it, keyed audio
+# starts a new call (logged).  "0s" = no max (locked out until unkey
+# or FM idle).  A Homebrew reconnect does not clear the lockout.
+# tx_lockout_max = "600s"       # default
 
 
 # Brandmeister master connection.

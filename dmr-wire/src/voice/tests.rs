@@ -143,6 +143,7 @@ fn test_voice_config() -> VoiceConfig {
         stream_timeout: Duration::from_secs(10),
         tx_timeout: Duration::from_secs(180),
         fm_idle_timeout: Duration::from_millis(500),
+        tx_lockout_max: Duration::from_secs(600),
         shutdown_drain: Duration::from_secs(1),
         repeater_id: DmrId::try_from(12345).unwrap(),
         src_id: SubscriberId::try_from(12345).unwrap(),
@@ -163,7 +164,14 @@ fn make_machine_with_lookup(callsign_lookup: Option<CallsignLookup>) -> TestMach
 }
 
 fn make_machine_with_codec(codec: Codec, callsign_lookup: Option<CallsignLookup>) -> TestMachine {
-    let cfg = test_voice_config();
+    make_machine_with_config(codec, callsign_lookup, test_voice_config())
+}
+
+fn make_machine_with_config(
+    codec: Codec,
+    callsign_lookup: Option<CallsignLookup>,
+    cfg: VoiceConfig,
+) -> TestMachine {
     let (audio_tx, audio_rx) = mpsc::channel(16);
     let (dmrd_out, dmrd_out_rx) = outbound::channel(16);
     let (metadata_tx, metadata_rx) = mpsc::channel(16);
@@ -1207,12 +1215,58 @@ async fn tx_lockout_cleared_by_fm_idle() {
     // after an FM-idle gap, must not be swallowed by the lockout.
     let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
     run_stuck_key_past_timeout(&mut m, &mut dmrd_out_rx).await;
-    m.tx_lockout = Some(Instant::now() - test_voice_config().fm_idle_timeout);
+    let lockout = m.tx_lockout.as_mut().expect("locked out");
+    lockout.last_audio = Instant::now() - test_voice_config().fm_idle_timeout;
     m.on_audio(&voice_audio()).await;
     assert!(m.tx_lockout.is_none());
     assert!(matches!(m.state, PttState::Tx(_)));
     let hdr = Dmrd::parse(dmrd_out_rx.try_recv().expect("expected header").packet()).unwrap();
     assert_eq!(hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_lockout_expires_after_max_while_keyed() {
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
+    run_stuck_key_past_timeout(&mut m, &mut dmrd_out_rx).await;
+    // Still keyed just short of the max: stays locked out.
+    let max = test_voice_config().tx_lockout_max;
+    m.tx_lockout.as_mut().expect("locked out").since = Instant::now() - max / 2;
+    m.on_audio(&voice_audio()).await;
+    assert!(m.tx_lockout.is_some());
+    assert!(dmrd_out_rx.try_recv().is_none());
+    // Past the max: keyed audio starts a new call.
+    m.tx_lockout.as_mut().expect("locked out").since = Instant::now() - max;
+    m.on_audio(&voice_audio()).await;
+    assert!(m.tx_lockout.is_none());
+    assert!(matches!(m.state, PttState::Tx(_)));
+    let hdr = Dmrd::parse(dmrd_out_rx.try_recv().expect("expected header").packet()).unwrap();
+    assert_eq!(hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_lockout_max_zero_is_unbounded() {
+    let cfg = VoiceConfig {
+        tx_lockout_max: Duration::ZERO,
+        ..test_voice_config()
+    };
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) =
+        make_machine_with_config(Codec::joint(StubVocoder), None, cfg);
+    run_stuck_key_past_timeout(&mut m, &mut dmrd_out_rx).await;
+    m.tx_lockout.as_mut().expect("locked out").since =
+        Instant::now() - test_voice_config().tx_lockout_max;
+    m.on_audio(&voice_audio()).await;
+    assert!(m.tx_lockout.is_some());
+    assert!(dmrd_out_rx.try_recv().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_lockout_survives_network_reset() {
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
+    run_stuck_key_past_timeout(&mut m, &mut dmrd_out_rx).await;
+    m.on_control(ControlEvent::NetworkReset).await;
+    assert!(m.tx_lockout.is_some());
+    m.on_audio(&voice_audio()).await;
+    assert!(dmrd_out_rx.try_recv().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
