@@ -3,6 +3,9 @@ use std::sync::Mutex;
 
 use dsp::biquad::pre_encode_voice_8khz;
 
+use super::outbound;
+use super::outbound::DmrdOutReceiver;
+use super::outbound::Outbound;
 use super::ptt::PttMachine;
 use super::ptt::PttState;
 use super::*;
@@ -72,10 +75,39 @@ impl Vocoder for PanickingVocoder {
 type TestMachine = (
     PttMachine,
     mpsc::Receiver<AudioFrame>,
-    mpsc::Receiver<[u8; PACKET_SIZE]>,
-    mpsc::UnboundedReceiver<[u8; PACKET_SIZE]>,
+    DmrdOutReceiver,
     mpsc::Receiver<MetaEvent>,
 );
+
+/// Next queued DMRD packet regardless of class.
+fn next_packet(rx: &mut DmrdOutReceiver) -> Option<[u8; PACKET_SIZE]> {
+    rx.try_recv().map(|out| *out.packet())
+}
+
+/// Assert `out` is one complete TX stream in wire order: control
+/// header, one or more voice bursts, control terminator, all on one
+/// stream_id.
+fn assert_tx_stream_order(out: &[Outbound]) {
+    let [first, voice @ .., last] = out else {
+        panic!("expected header + terminator, got {} packets", out.len());
+    };
+    assert!(matches!(first, Outbound::Control(_)), "first: {first:?}");
+    let hdr = Dmrd::parse(first.packet()).unwrap();
+    assert_eq!(hdr.frame_type, FrameType::DataSync);
+    assert_eq!(hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+    assert!(!voice.is_empty(), "expected at least one voice burst");
+    for v in voice {
+        assert!(matches!(v, Outbound::Voice(_)), "mid-stream: {v:?}");
+        let dmrd = Dmrd::parse(v.packet()).unwrap();
+        assert_ne!(dmrd.frame_type, FrameType::DataSync);
+        assert_eq!(dmrd.stream_id, hdr.stream_id);
+    }
+    assert!(matches!(last, Outbound::Control(_)), "last: {last:?}");
+    let term = Dmrd::parse(last.packet()).unwrap();
+    assert_eq!(term.frame_type, FrameType::DataSync);
+    assert_eq!(term.dtype_vseq, DATA_TYPE_VOICE_TERMINATOR);
+    assert_eq!(term.stream_id, hdr.stream_id);
+}
 
 fn test_voice_config() -> VoiceConfig {
     VoiceConfig {
@@ -103,8 +135,7 @@ fn make_machine() -> TestMachine {
 fn make_machine_with_lookup(callsign_lookup: Option<CallsignLookup>) -> TestMachine {
     let cfg = test_voice_config();
     let (audio_tx, audio_rx) = mpsc::channel(16);
-    let (dmrd_voice_out, dmrd_voice_rx) = mpsc::channel(16);
-    let (dmrd_control_out, dmrd_control_rx) = mpsc::unbounded_channel();
+    let (dmrd_out, dmrd_out_rx) = outbound::channel(16);
     let (metadata_tx, metadata_rx) = mpsc::channel(16);
     let m = PttMachine::new(
         cfg,
@@ -112,14 +143,13 @@ fn make_machine_with_lookup(callsign_lookup: Option<CallsignLookup>) -> TestMach
         PttPolicy::default(),
         Box::new(StubVocoder),
         audio_tx,
-        dmrd_voice_out,
-        dmrd_control_out,
+        dmrd_out,
         metadata_tx,
         None,
         callsign_lookup,
         CancellationToken::new(),
     );
-    (m, audio_rx, dmrd_voice_rx, dmrd_control_rx, metadata_rx)
+    (m, audio_rx, dmrd_out_rx, metadata_rx)
 }
 
 fn voice_dmrd(stream_id: u32) -> Dmrd {
@@ -237,7 +267,7 @@ fn matches_config_call_type_mismatch_rejects() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rx_header_starts_rx() {
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0xAA)).await;
     assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0xAA));
 }
@@ -250,7 +280,7 @@ async fn rx_voice_produces_usrp() {
     // bug where the audio path passes the wrong samples through (e.g.
     // a vocoder-output mix-up, sample-buffer reuse, or a silent-frame
     // substitution).
-    let (mut m, mut audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, mut audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0xBB)).await;
     m.on_dmrd(&voice_dmrd(0xBB)).await;
     let mut count = 0;
@@ -272,8 +302,7 @@ async fn rx_seq_gap_counts_dropped_ambe_frames() {
     const FIRST_VOICE_SEQ: u8 = 254;
     const LOST_PACKETS: u8 = 2;
     let (audio_tx, _audio_rx) = mpsc::channel(16);
-    let (dmrd_voice_out, _dmrd_voice_rx) = mpsc::channel(16);
-    let (dmrd_control_out, _dmrd_control_rx) = mpsc::unbounded_channel();
+    let (dmrd_out, _dmrd_out_rx) = outbound::channel(16);
     let (metadata_tx, _metadata_rx) = mpsc::channel(16);
     let (stats_tx, mut stats_rx) = mpsc::channel(64);
     let mut m = PttMachine::new(
@@ -282,8 +311,7 @@ async fn rx_seq_gap_counts_dropped_ambe_frames() {
         PttPolicy::default(),
         Box::new(StubVocoder),
         audio_tx,
-        dmrd_voice_out,
-        dmrd_control_out,
+        dmrd_out,
         metadata_tx,
         Some(stats_tx),
         None,
@@ -318,7 +346,7 @@ async fn rx_seq_gap_counts_dropped_ambe_frames() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rx_terminator_enters_hang() {
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0xCC)).await;
     m.on_dmrd(&terminator_dmrd(0xCC)).await;
     assert!(matches!(m.state, PttState::RxHang(_)));
@@ -341,8 +369,7 @@ async fn rx_header_uses_callsign_lookup_when_provided() {
             None
         }
     });
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, mut metadata_rx) =
-        make_machine_with_lookup(Some(lookup));
+    let (mut m, _audio_rx, _dmrd_out_rx, mut metadata_rx) = make_machine_with_lookup(Some(lookup));
     m.on_dmrd(&header_dmrd(0xAA)).await;
     let meta = expect_call(&mut metadata_rx);
     assert_eq!(meta.call.as_deref(), Some("N0CALL"));
@@ -352,8 +379,7 @@ async fn rx_header_uses_callsign_lookup_when_provided() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rx_header_omits_call_name_on_lookup_miss() {
     let lookup: CallsignLookup = std::sync::Arc::new(|_| None);
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, mut metadata_rx) =
-        make_machine_with_lookup(Some(lookup));
+    let (mut m, _audio_rx, _dmrd_out_rx, mut metadata_rx) = make_machine_with_lookup(Some(lookup));
     m.on_dmrd(&header_dmrd(0xAA)).await;
     let meta = expect_call(&mut metadata_rx);
     assert!(meta.call.is_none());
@@ -362,7 +388,7 @@ async fn rx_header_omits_call_name_on_lookup_miss() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rx_header_emits_call_metadata() {
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, mut metadata_rx) = make_machine();
+    let (mut m, _audio_rx, _dmrd_out_rx, mut metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0xAA)).await;
     let meta = expect_call(&mut metadata_rx);
     // src_id 12345, dst_id 91 from header_dmrd; slot 1, cc 1 from
@@ -377,7 +403,7 @@ async fn rx_header_emits_call_metadata() {
 async fn rx_terminator_clears_metadata() {
     // Header emits a populated Call; terminator emits Clear so a
     // downstream consumer that latches knows to clear.
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, mut metadata_rx) = make_machine();
+    let (mut m, _audio_rx, _dmrd_out_rx, mut metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0xBE)).await;
     let _hdr = expect_call(&mut metadata_rx);
     m.on_dmrd(&terminator_dmrd(0xBE)).await;
@@ -391,7 +417,7 @@ async fn shutdown_during_rxhang_does_not_double_clear() {
     // a second Clear -- a downstream consumer that latches on
     // Clear would log the call twice or, worse, report an
     // active call cleared after it had already ended.
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, mut metadata_rx) = make_machine();
+    let (mut m, _audio_rx, _dmrd_out_rx, mut metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0xCC)).await;
     let _ = expect_call(&mut metadata_rx);
     m.on_dmrd(&terminator_dmrd(0xCC)).await;
@@ -410,7 +436,7 @@ async fn rx_stream_change_emits_new_metadata() {
     // Mid-Rx, a voice frame for a new stream_id triggers a fresh
     // metadata emission so the consumer learns about the new
     // talker.
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, mut metadata_rx) = make_machine();
+    let (mut m, _audio_rx, _dmrd_out_rx, mut metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0x111)).await;
     let _first = expect_call(&mut metadata_rx);
     let mut second = voice_dmrd(0x222);
@@ -425,7 +451,7 @@ async fn rx_stream_change_emits_unkey_for_prior_stream() {
     // The audio_tx consumer (usrp::tx_task) keys per-call diagnostic
     // recorders off keyup transitions; a stream change must surface
     // as unkey(prior_sid) -> keyup(new_sid).
-    let (mut m, mut audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, mut audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_dmrd(&voice_dmrd(0x111)).await;
     while let Ok(f) = audio_rx.try_recv() {
         assert_eq!(f.dmr_stream_id, Some(0x111));
@@ -447,19 +473,19 @@ async fn rx_stream_change_emits_unkey_for_prior_stream() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rx_hang_blocks_tx() {
-    let (mut m, _audio_rx, mut dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
     m.state = PttState::RxHang(Instant::now() + Duration::from_secs(10));
     m.on_audio(&voice_audio()).await;
     assert!(matches!(m.state, PttState::RxHang(_)));
-    assert!(dmrd_voice_rx.try_recv().is_err());
+    assert!(dmrd_out_rx.try_recv().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_keyup_sends_header() {
-    let (mut m, _audio_rx, _dmrd_voice_rx, mut dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_audio(&voice_audio()).await;
     assert!(matches!(m.state, PttState::Tx(_)));
-    let pkt = dmrd_control_rx.try_recv().unwrap();
+    let pkt = next_packet(&mut dmrd_out_rx).unwrap();
     let dmrd = Dmrd::parse(&pkt).unwrap();
     assert_eq!(dmrd.frame_type, FrameType::DataSync);
     assert_eq!(dmrd.dtype_vseq, DATA_TYPE_VOICE_HEADER);
@@ -471,8 +497,7 @@ fn make_machine_with_callsign(callsign: &str) -> TestMachine {
     let mut cfg = test_voice_config();
     cfg.callsign = callsign.to_string();
     let (audio_tx, audio_rx) = mpsc::channel(16);
-    let (dmrd_voice_out, dmrd_voice_rx) = mpsc::channel(16);
-    let (dmrd_control_out, dmrd_control_rx) = mpsc::unbounded_channel();
+    let (dmrd_out, dmrd_out_rx) = outbound::channel(16);
     let (metadata_tx, metadata_rx) = mpsc::channel(16);
     let m = PttMachine::new(
         cfg,
@@ -480,14 +505,13 @@ fn make_machine_with_callsign(callsign: &str) -> TestMachine {
         PttPolicy::default(),
         Box::new(StubVocoder),
         audio_tx,
-        dmrd_voice_out,
-        dmrd_control_out,
+        dmrd_out,
         metadata_tx,
         None,
         None,
         CancellationToken::new(),
     );
-    (m, audio_rx, dmrd_voice_rx, dmrd_control_rx, metadata_rx)
+    (m, audio_rx, dmrd_out_rx, metadata_rx)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -495,8 +519,7 @@ async fn tx_with_short_callsign_includes_ta_in_rotation() {
     // Configured callsign fits TA Header (<=7 ASCII chars), so
     // lc_rotation is [voice_lc, ta_header] and superframes
     // alternate.
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) =
-        make_machine_with_callsign("N0CALL");
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine_with_callsign("N0CALL");
     m.on_audio(&voice_audio()).await;
     let PttState::Tx(tx) = &m.state else {
         unreachable!()
@@ -508,8 +531,7 @@ async fn tx_with_short_callsign_includes_ta_in_rotation() {
 async fn tx_with_empty_callsign_omits_ta() {
     // No callsign -> no TA -> single-entry rotation, voice LC
     // every superframe (existing behavior preserved).
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) =
-        make_machine_with_callsign("");
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine_with_callsign("");
     m.on_audio(&voice_audio()).await;
     let PttState::Tx(tx) = &m.state else {
         unreachable!()
@@ -520,7 +542,7 @@ async fn tx_with_empty_callsign_omits_ta() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_with_long_callsign_includes_ta_blocks() {
     // 15-char alias -> header + 1 block -> rotation = voice + 2 TA = 3.
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) =
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) =
         make_machine_with_callsign("N0CALL Operator");
     m.on_audio(&voice_audio()).await;
     let PttState::Tx(tx) = &m.state else {
@@ -532,7 +554,7 @@ async fn tx_with_long_callsign_includes_ta_blocks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_with_oversized_callsign_omits_ta() {
     // >31 chars -> TA encoder returns empty -> voice-only rotation.
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) =
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) =
         make_machine_with_callsign("THIRTYTWOCHARTHIRTYTWOCHARTHIRTY2");
     m.on_audio(&voice_audio()).await;
     let PttState::Tx(tx) = &m.state else {
@@ -545,8 +567,7 @@ async fn tx_with_oversized_callsign_omits_ta() {
 async fn tx_superframe_idx_advances_on_vseq_wrap() {
     // Send one full superframe worth of audio (6 bursts * 3 PCM
     // frames = 18 frames) and verify superframe_idx incremented.
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) =
-        make_machine_with_callsign("N0CALL");
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine_with_callsign("N0CALL");
     // 18 voice frames -> 6 bursts (one per FRAMES_PER_BURST=3
     // pcm frames) -> superframe_idx = 1 after wrap.
     for _ in 0..18 {
@@ -571,14 +592,19 @@ async fn tx_lc_rotation_alternates_across_superframes() {
     // and never put TA on air -- silent regression we'd only
     // notice with a DMR receiver.  Keying off vseq=1 (fragment 0)
     // since fragment 0 has the LCSS=1 distinct LC payload.
-    let (mut m, _audio_rx, mut dmrd_voice_rx, mut dmrd_control_rx, _metadata_rx) =
-        make_machine_with_callsign("N0CALL");
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine_with_callsign("N0CALL");
     // 36 PCM frames -> 12 bursts -> 2 full superframes.
     for _ in 0..36 {
         m.on_audio(&voice_audio()).await;
     }
+    assert!(matches!(
+        Dmrd::parse(&next_packet(&mut dmrd_out_rx).expect("expected header"))
+            .unwrap()
+            .dtype_vseq,
+        DATA_TYPE_VOICE_HEADER
+    ));
     let mut frag0: Vec<[u8; 4]> = Vec::new();
-    while let Ok(pkt) = dmrd_voice_rx.try_recv() {
+    while let Some(pkt) = next_packet(&mut dmrd_out_rx) {
         let dmrd = Dmrd::parse(&pkt).unwrap();
         if dmrd.frame_type == FrameType::Voice && dmrd.dtype_vseq == 1 {
             let emb = super::super::frame::extract_sync_section(&dmrd.dmr_data);
@@ -591,41 +617,79 @@ async fn tx_lc_rotation_alternates_across_superframes() {
         frag0.len()
     );
     assert_ne!(frag0[0], frag0[1], "LC rotation did not advance");
-    assert!(matches!(
-        Dmrd::parse(&dmrd_control_rx.try_recv().expect("expected header"))
-            .unwrap()
-            .dtype_vseq,
-        DATA_TYPE_VOICE_HEADER
-    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_unkey_sends_terminator() {
-    let (mut m, _audio_rx, _dmrd_voice_rx, mut dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_audio(&voice_audio()).await;
     m.on_audio(&unkey_audio()).await;
     assert!(matches!(m.state, PttState::Idle));
     let mut last = None;
-    while let Ok(pkt) = dmrd_control_rx.try_recv() {
+    while let Some(pkt) = next_packet(&mut dmrd_out_rx) {
         last = Some(pkt);
     }
     let dmrd = Dmrd::parse(last.as_ref().unwrap()).unwrap();
     assert_eq!(dmrd.dtype_vseq, DATA_TYPE_VOICE_TERMINATOR);
 }
 
+/// Key up and send one full burst plus one leftover PCM frame, so
+/// the TX-end path has a partial burst to flush before the
+/// terminator.
+async fn tx_with_partial_burst() -> (PttMachine, DmrdOutReceiver) {
+    let (mut m, _audio_rx, dmrd_out_rx, _metadata_rx) = make_machine();
+    for _ in 0..=FRAMES_PER_BURST {
+        m.on_audio(&voice_audio()).await;
+    }
+    (m, dmrd_out_rx)
+}
+
+/// The final flushed voice burst must be queued before the
+/// terminator on every TX-end path, or BM sees voice after
+/// end-of-call.
+fn assert_flush_precedes_terminator(mut rx: DmrdOutReceiver) {
+    let out: Vec<_> = std::iter::from_fn(|| rx.try_recv()).collect();
+    assert_tx_stream_order(&out);
+    assert_eq!(out.len(), 4, "header + full burst + flushed burst + term");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_unkey_terminator_follows_flushed_voice() {
+    let (mut m, rx) = tx_with_partial_burst().await;
+    m.on_audio(&unkey_audio()).await;
+    assert_flush_precedes_terminator(rx);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_timeout_terminator_follows_flushed_voice() {
+    let (mut m, rx) = tx_with_partial_burst().await;
+    if let PttState::Tx(ref mut tx) = m.state {
+        tx.started = Instant::now() - test_voice_config().tx_timeout - Duration::from_secs(1);
+    }
+    m.on_timeout().await;
+    assert_flush_precedes_terminator(rx);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_shutdown_terminator_follows_flushed_voice() {
+    let (mut m, rx) = tx_with_partial_burst().await;
+    m.on_shutdown().await;
+    assert_flush_precedes_terminator(rx);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_blocked_during_rx() {
-    let (mut m, _audio_rx, _dmrd_voice_rx, mut dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0xDD)).await;
     assert!(matches!(m.state, PttState::Rx(_)));
     m.on_audio(&voice_audio()).await;
     assert!(matches!(m.state, PttState::Rx(_)));
-    assert!(dmrd_control_rx.try_recv().is_err());
+    assert!(dmrd_out_rx.try_recv().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rx_blocked_during_tx() {
-    let (mut m, mut audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, mut audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_audio(&voice_audio()).await;
     assert!(matches!(m.state, PttState::Tx(_)));
     m.on_dmrd(&header_dmrd(0xEE)).await;
@@ -635,7 +699,7 @@ async fn rx_blocked_during_tx() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rx_during_hang_restarts_rx() {
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.state = PttState::RxHang(Instant::now() + Duration::from_secs(10));
     m.on_dmrd(&header_dmrd(0xFF)).await;
     assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0xFF));
@@ -646,7 +710,7 @@ async fn rx_timeout_emits_unkey_and_enters_hang() {
     // Simulate an Rx state whose last_voice is old enough that
     // the outer select would have fired sleep_until.  Calling
     // on_timeout unconditionally processes the state.
-    let (mut m, mut audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, mut audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0x11)).await;
     let _ = audio_rx.try_recv(); // drain anything from header
     m.on_timeout().await;
@@ -657,7 +721,7 @@ async fn rx_timeout_emits_unkey_and_enters_hang() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rx_hang_timeout_returns_to_idle() {
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.state = PttState::RxHang(Instant::now());
     m.on_timeout().await;
     assert!(matches!(m.state, PttState::Idle));
@@ -665,16 +729,16 @@ async fn rx_hang_timeout_returns_to_idle() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_timeout_emits_terminator() {
-    let (mut m, _audio_rx, _dmrd_voice_rx, mut dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_audio(&voice_audio()).await; // enter Tx, emits header
-    let _ = dmrd_control_rx.try_recv(); // drain header
+    let _ = next_packet(&mut dmrd_out_rx); // drain header
     // Back-date started so tx_timeout has elapsed.
     if let PttState::Tx(ref mut tx) = m.state {
         tx.started = Instant::now() - Duration::from_secs(181);
     }
     m.on_timeout().await;
     let mut saw_term = false;
-    while let Ok(pkt) = dmrd_control_rx.try_recv() {
+    while let Some(pkt) = next_packet(&mut dmrd_out_rx) {
         let dmrd = Dmrd::parse(&pkt).unwrap();
         if dmrd.frame_type == FrameType::DataSync && dmrd.dtype_vseq == DATA_TYPE_VOICE_TERMINATOR {
             saw_term = true;
@@ -748,11 +812,11 @@ async fn rx_allowed_during_tx_lockout() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_timeout_is_noop() {
-    let (mut m, mut audio_rx, mut dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, mut audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_timeout().await;
     assert!(matches!(m.state, PttState::Idle));
     assert!(audio_rx.try_recv().is_err());
-    assert!(dmrd_voice_rx.try_recv().is_err());
+    assert!(dmrd_out_rx.try_recv().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -760,7 +824,7 @@ async fn rx_voice_for_different_stream_switches_stream_id() {
     // Mid-Rx, a voice frame for a new stream_id re-homes Rx onto
     // the new stream rather than dropping or starting a parallel
     // state.  Covers the voice.rs `"RX stream change"` branch.
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0xAAA1)).await;
     m.on_dmrd(&voice_dmrd(0xAAA2)).await;
     let PttState::Rx(rx) = &m.state else {
@@ -776,7 +840,7 @@ async fn unkey_usrp_during_rx_does_not_drop_state() {
     // unconditionally take_state'd in the unkey branch and
     // silently lost the Rx context (and the hang timer that
     // would have followed terminator).
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0xBEEF)).await;
     assert!(matches!(m.state, PttState::Rx(_)));
     m.on_audio(&unkey_audio()).await;
@@ -789,7 +853,7 @@ async fn unkey_usrp_during_rx_does_not_drop_state() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unkey_usrp_during_rxhang_does_not_drop_state() {
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.state = PttState::RxHang(Instant::now() + Duration::from_secs(10));
     m.on_audio(&unkey_audio()).await;
     assert!(matches!(m.state, PttState::RxHang(_)));
@@ -799,7 +863,7 @@ async fn unkey_usrp_during_rxhang_does_not_drop_state() {
 async fn terminator_for_other_stream_keeps_rx() {
     // Terminator with a stream_id different from the current Rx
     // is ignored (no transition to RxHang).
-    let (mut m, _audio_rx, _dmrd_voice_rx, _dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0xAAA1)).await;
     m.on_dmrd(&terminator_dmrd(0xAAA2)).await;
     assert!(
@@ -818,8 +882,7 @@ struct Rig {
     audio_in: mpsc::Sender<AudioFrame>,
     control_in: mpsc::Sender<ControlEvent>,
     audio_out: mpsc::Receiver<AudioFrame>,
-    dmrd_voice_out: mpsc::Receiver<[u8; PACKET_SIZE]>,
-    dmrd_control_out: mpsc::UnboundedReceiver<[u8; PACKET_SIZE]>,
+    dmrd_out: DmrdOutReceiver,
     cancel: CancellationToken,
     handle: tokio::task::JoinHandle<()>,
 }
@@ -831,8 +894,7 @@ impl Rig {
         let (audio_in, audio_rx) = mpsc::channel(16);
         let (control_in, control_rx) = mpsc::channel(16);
         let (audio_tx, audio_out) = mpsc::channel(16);
-        let (dmrd_voice_out_tx, dmrd_voice_out) = mpsc::channel(16);
-        let (dmrd_control_out_tx, dmrd_control_out) = mpsc::unbounded_channel();
+        let (dmrd_out_tx, dmrd_out) = outbound::channel(16);
         let (metadata_tx, _metadata_out) = mpsc::channel(16);
         let cancel = CancellationToken::new();
         let handle = tokio::spawn(voice_task(
@@ -840,8 +902,7 @@ impl Rig {
             audio_rx,
             control_rx,
             audio_tx,
-            dmrd_voice_out_tx,
-            dmrd_control_out_tx,
+            dmrd_out_tx,
             metadata_tx,
             None,
             None,
@@ -856,8 +917,7 @@ impl Rig {
             audio_in,
             control_in,
             audio_out,
-            dmrd_voice_out,
-            dmrd_control_out,
+            dmrd_out,
             cancel,
             handle,
         }
@@ -876,34 +936,23 @@ impl Rig {
         drain_with_idle_timeout(&mut self.audio_out).await
     }
 
-    async fn drain_voice_dmrd(&mut self) -> Vec<[u8; PACKET_SIZE]> {
-        drain_with_idle_timeout(&mut self.dmrd_voice_out).await
-    }
-
-    async fn drain_control_dmrd(&mut self) -> Vec<[u8; PACKET_SIZE]> {
-        drain_unbounded_with_idle_timeout(&mut self.dmrd_control_out).await
+    async fn drain_dmrd_out(&mut self) -> Vec<Outbound> {
+        let mut out = Vec::new();
+        while let Ok(Some(item)) = tokio::time::timeout(DRAIN_IDLE, self.dmrd_out.recv()).await {
+            out.push(item);
+        }
+        out
     }
 }
+
+/// Producer silence that marks the end of a drain.  Big enough to
+/// absorb scheduler jitter on CI, small enough that tests stay under
+/// a second even when they drain multiple bursts.
+const DRAIN_IDLE: Duration = Duration::from_millis(50);
 
 async fn drain_with_idle_timeout<T>(rx: &mut mpsc::Receiver<T>) -> Vec<T> {
-    // 50 ms of producer silence means the burst is done.  Big
-    // enough to absorb scheduler jitter on CI, small enough
-    // that tests stay under a second even when they drain
-    // multiple bursts.
-    const IDLE_MS: u64 = 50;
     let mut out = Vec::new();
-    while let Ok(Some(item)) = tokio::time::timeout(Duration::from_millis(IDLE_MS), rx.recv()).await
-    {
-        out.push(item);
-    }
-    out
-}
-
-async fn drain_unbounded_with_idle_timeout<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> Vec<T> {
-    const IDLE_MS: u64 = 50;
-    let mut out = Vec::new();
-    while let Ok(Some(item)) = tokio::time::timeout(Duration::from_millis(IDLE_MS), rx.recv()).await
-    {
+    while let Ok(Some(item)) = tokio::time::timeout(DRAIN_IDLE, rx.recv()).await {
         out.push(item);
     }
     out
@@ -928,8 +977,7 @@ async fn integration_full_rx_call() {
     assert!(!frames[3].keyup, "expected final unkey");
 
     // No DMRD emitted in RX-only direction.
-    assert!(rig.drain_voice_dmrd().await.is_empty());
-    assert!(rig.drain_control_dmrd().await.is_empty());
+    assert!(rig.drain_dmrd_out().await.is_empty());
     rig.shutdown().await;
 }
 
@@ -945,32 +993,8 @@ async fn integration_full_tx_call() {
     rig.audio_in.send(voice_audio()).await.unwrap();
     rig.audio_in.send(unkey_audio()).await.unwrap();
 
-    let voice_pkts = rig.drain_voice_dmrd().await;
-    let control_pkts = rig.drain_control_dmrd().await;
-    assert!(!voice_pkts.is_empty(), "expected at least one voice packet");
-    assert!(
-        control_pkts.len() >= 2,
-        "expected header + terminator control packets, got {}",
-        control_pkts.len()
-    );
-
-    let control: Vec<_> = control_pkts
-        .iter()
-        .map(|p| Dmrd::parse(p).unwrap())
-        .collect();
-    let voice: Vec<_> = voice_pkts.iter().map(|p| Dmrd::parse(p).unwrap()).collect();
-    assert_eq!(control.first().unwrap().frame_type, FrameType::DataSync);
-    assert_eq!(control.first().unwrap().dtype_vseq, DATA_TYPE_VOICE_HEADER);
-    assert_eq!(control.last().unwrap().frame_type, FrameType::DataSync);
-    assert_eq!(
-        control.last().unwrap().dtype_vseq,
-        DATA_TYPE_VOICE_TERMINATOR
-    );
-
-    let sid = control.first().unwrap().stream_id;
-    assert!(control.iter().all(|p| p.stream_id == sid));
-    assert!(voice.iter().all(|p| p.stream_id == sid));
-
+    let out = rig.drain_dmrd_out().await;
+    assert_tx_stream_order(&out);
     rig.shutdown().await;
 }
 
@@ -1004,17 +1028,20 @@ async fn integration_shutdown_in_tx_emits_terminator() {
 
     // Get into Tx with a keyup + voice frame.
     rig.audio_in.send(voice_audio()).await.unwrap();
-    let _ = rig.drain_control_dmrd().await; // consume header
+    let _ = rig.drain_dmrd_out().await; // consume header
 
     rig.cancel.cancel();
     let mut tail = Vec::new();
-    while let Ok(Some(p)) =
-        tokio::time::timeout(Duration::from_millis(200), rig.dmrd_control_out.recv()).await
+    while let Ok(Some(out)) =
+        tokio::time::timeout(Duration::from_millis(200), rig.dmrd_out.recv()).await
     {
-        tail.push(p);
+        tail.push(out);
     }
     // on_shutdown flushes any partial burst then sends a terminator.
-    let parsed: Vec<_> = tail.iter().map(|p| Dmrd::parse(p).unwrap()).collect();
+    let parsed: Vec<_> = tail
+        .iter()
+        .map(|out| Dmrd::parse(out.packet()).unwrap())
+        .collect();
     assert!(
         parsed
             .iter()
@@ -1027,16 +1054,16 @@ async fn integration_shutdown_in_tx_emits_terminator() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_network_reset_drops_active_call() {
-    let (mut m, _audio_rx, _dmrd_voice_rx, mut dmrd_control_rx, _metadata_rx) = make_machine();
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_audio(&voice_audio()).await;
-    let hdr = Dmrd::parse(&dmrd_control_rx.try_recv().unwrap()).unwrap();
+    let hdr = Dmrd::parse(&next_packet(&mut dmrd_out_rx).unwrap()).unwrap();
 
     m.on_audio(&voice_audio()).await;
     m.on_control(ControlEvent::NetworkReset).await;
     assert!(matches!(m.state, PttState::Idle));
 
     m.on_audio(&voice_audio()).await;
-    let restarted = Dmrd::parse(&dmrd_control_rx.try_recv().unwrap()).unwrap();
+    let restarted = Dmrd::parse(&next_packet(&mut dmrd_out_rx).unwrap()).unwrap();
     assert_eq!(restarted.frame_type, FrameType::DataSync);
     assert_eq!(restarted.dtype_vseq, DATA_TYPE_VOICE_HEADER);
     assert_ne!(restarted.stream_id, hdr.stream_id);
@@ -1077,8 +1104,7 @@ fn pcm_rms(frames: &[PcmFrame]) -> f32 {
 async fn measure_filtered_rms(freq: f32) -> f32 {
     let recorded: Arc<Mutex<Vec<PcmFrame>>> = Arc::new(Mutex::new(Vec::new()));
     let (audio_tx, _audio_rx) = mpsc::channel(64);
-    let (dmrd_voice_out, _dmrd_voice_rx) = mpsc::channel(64);
-    let (dmrd_control_out, _dmrd_control_rx) = mpsc::unbounded_channel();
+    let (dmrd_out, _dmrd_out_rx) = outbound::channel(64);
     let (metadata_tx, _metadata_rx) = mpsc::channel(16);
     let mut m = PttMachine::new(
         test_voice_config(),
@@ -1090,8 +1116,7 @@ async fn measure_filtered_rms(freq: f32) -> f32 {
             recorded: recorded.clone(),
         }),
         audio_tx,
-        dmrd_voice_out,
-        dmrd_control_out,
+        dmrd_out,
         metadata_tx,
         None,
         None,
@@ -1128,8 +1153,7 @@ async fn pre_encode_filter_output_matches_direct_filter() {
     // or reordered samples in the encode path that the RMS test would miss.
     let recorded: Arc<Mutex<Vec<PcmFrame>>> = Arc::new(Mutex::new(Vec::new()));
     let (audio_tx, _audio_rx) = mpsc::channel(16);
-    let (dmrd_voice_out, _dmrd_voice_rx) = mpsc::channel(16);
-    let (dmrd_control_out, _dmrd_control_rx) = mpsc::unbounded_channel();
+    let (dmrd_out, _dmrd_out_rx) = outbound::channel(16);
     let (metadata_tx, _metadata_rx) = mpsc::channel(16);
     let mut m = PttMachine::new(
         test_voice_config(),
@@ -1141,8 +1165,7 @@ async fn pre_encode_filter_output_matches_direct_filter() {
             recorded: recorded.clone(),
         }),
         audio_tx,
-        dmrd_voice_out,
-        dmrd_control_out,
+        dmrd_out,
         metadata_tx,
         None,
         None,
@@ -1179,8 +1202,8 @@ async fn integration_network_reset_restarts_tx_with_fresh_header() {
     let mut rig = Rig::start();
 
     rig.audio_in.send(voice_audio()).await.unwrap();
-    let first = rig.drain_control_dmrd().await;
-    let first_hdr = Dmrd::parse(first.first().unwrap()).unwrap();
+    let first = rig.drain_dmrd_out().await;
+    let first_hdr = Dmrd::parse(first.first().unwrap().packet()).unwrap();
     assert_eq!(first_hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
 
     rig.audio_in.send(voice_audio()).await.unwrap();
@@ -1190,8 +1213,11 @@ async fn integration_network_reset_restarts_tx_with_fresh_header() {
         .unwrap();
     rig.audio_in.send(voice_audio()).await.unwrap();
 
-    let resumed = rig.drain_control_dmrd().await;
-    let parsed: Vec<_> = resumed.iter().map(|p| Dmrd::parse(p).unwrap()).collect();
+    let resumed = rig.drain_dmrd_out().await;
+    let parsed: Vec<_> = resumed
+        .iter()
+        .map(|out| Dmrd::parse(out.packet()).unwrap())
+        .collect();
     let hdr = parsed
         .iter()
         .find(|p| p.frame_type == FrameType::DataSync && p.dtype_vseq == DATA_TYPE_VOICE_HEADER)
@@ -1205,8 +1231,7 @@ async fn integration_network_reset_restarts_tx_with_fresh_header() {
 async fn vocoder_panic_cancels_voice_task() {
     let cancel = CancellationToken::new();
     let (audio_tx, _audio_rx) = mpsc::channel(16);
-    let (dmrd_voice_out, _dmrd_voice_rx) = mpsc::channel(16);
-    let (dmrd_control_out, _dmrd_control_rx) = mpsc::unbounded_channel();
+    let (dmrd_out, _dmrd_out_rx) = outbound::channel(16);
     let (metadata_tx, _metadata_rx) = mpsc::channel(16);
     let mut m = PttMachine::new(
         test_voice_config(),
@@ -1214,8 +1239,7 @@ async fn vocoder_panic_cancels_voice_task() {
         PttPolicy::default(),
         Box::new(PanickingVocoder),
         audio_tx,
-        dmrd_voice_out,
-        dmrd_control_out,
+        dmrd_out,
         metadata_tx,
         None,
         None,

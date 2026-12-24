@@ -424,7 +424,7 @@ paths drops.
 
 **`try_send` drop warnings are problem sentinels, not noise.** The
 logs in `dmr-wire/src/voice/ptt.rs` ("audio tx channel full,
-dropping voice burst" and "DMRD out channel full, dropping packet")
+dropping voice burst" and "DMRD out voice budget full, dropping packet")
 should never fire in steady state -- the channels have 16-64 slots of
 headroom and pacers drain promptly.  If either appears in
 production, the consumer (usrp::tx_task or homebrew_client) is
@@ -441,16 +441,25 @@ is by design -- voice frames queued during disconnect would be
 discarded on reconnect anyway, so we drop them at the producer with
 a log line rather than stall voice_task.
 
-**DMRD egress is split into two channels: voice (bounded, 64 slots)
-and control (unbounded).**  Voice frames may drop under backpressure
-without breaking a call -- the receiver fills the gap with silence
-or comfort noise.  Control frames (voice LC header, terminator) must
-land or the receiving peer never sees the call boundaries: a missed
-header looks like a stream-timeout-recovered call; a missed
-terminator strands the peer's RX in hang state.  The unbounded
-control channel is therefore intentional: a brief stall on the
-homebrew side queues control frames rather than dropping them,
-which costs a little memory but never corrupts call semantics.
+**DMRD egress is one ordered FIFO with two backpressure classes**
+(`dmr_wire::voice::outbound`).  A TX stream must hit the wire as
+header -> voice bursts -> terminator; separate voice and control
+queues let the consumer reorder them (a terminator overtaking the
+final flushed burst makes BM see voice after end-of-call), so every
+packet shares one queue tagged `Outbound::Voice` / `Outbound::Control`.
+The class policies are enforced on the producer side:
+
+- Voice is budgeted at 64 queued bursts (a semaphore permit rides
+  with each queued burst and is released on dequeue).  Past that,
+  voice drops at the producer -- the receiver fills the gap with
+  silence or comfort noise.
+- Control (voice LC header, terminator) is exempt from the budget
+  and the FIFO is unbounded.  Control frames must land or the
+  receiving peer never sees the call boundaries: a missed header
+  looks like a stream-timeout-recovered call; a missed terminator
+  strands the peer's RX in hang state.  A brief stall on the
+  homebrew side queues control frames rather than dropping them,
+  which costs a little memory but never corrupts call semantics.
 
 **Shutdown can wait up to SERIAL_TIMEOUT on an in-flight vocoder
 call.** Cancel fires via `CancellationToken`; `spawn_blocking` keeps
