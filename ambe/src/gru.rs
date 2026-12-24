@@ -20,6 +20,7 @@
 
 use std::ops::RangeInclusive;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use pulp::Arch;
@@ -420,9 +421,18 @@ pub(crate) fn silence_pcm(out_db: dsp::dB) -> PcmFrame {
     out
 }
 
-/// µ-law decode: 8-bit code 0..=255 → f32 PCM in [-1, 1].
-/// Then scale to i16 range.
+/// µ-law decode: 8-bit code 0..=255 → i16 PCM, by table lookup.
 pub(crate) fn ulaw_decode(mu: u8) -> i16 {
+    ULAW_PCM[usize::from(mu)]
+}
+
+/// `ulaw_expand` for every µ-law code.
+static ULAW_PCM: LazyLock<[i16; MU_CHANNELS]> =
+    LazyLock::new(|| std::array::from_fn(|mu| ulaw_expand(mu as u8)));
+
+/// µ-law expansion: 8-bit code 0..=255 → f32 PCM in [-1, 1], then
+/// scaled to i16 range.
+fn ulaw_expand(mu: u8) -> i16 {
     const MU: f32 = 255.0;
     let x = f32::from(mu) * 2.0 / MU - 1.0;
     let linear = x.signum() * ((1.0 + MU).powf(x.abs()) - 1.0) / MU;
