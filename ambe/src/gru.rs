@@ -22,11 +22,10 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Instant;
 
-use faer::Accum;
-use faer::Mat;
-use faer::MatMut;
-use faer::MatRef;
-use faer::Par;
+use pulp::Arch;
+use pulp::Simd;
+use pulp::WithSimd;
+
 use tracing::info;
 use tracing::warn;
 use tract_onnx::prelude::Framework;
@@ -126,8 +125,6 @@ const GATES: usize = 3;
 ///
 /// The three gates are fused: gate-stacked tensors hold r, z, n blocks
 /// of `hidden` rows each, so one GEMV per step covers all gates.
-/// Weight matrices are column-major `faer::Mat<f32>` (re-laid-out from
-/// row-major on disk; shape is unchanged); SIMD dispatch is handled by faer.
 pub(crate) struct GruWeights {
     /// GRU hidden dimension for this model variant.
     pub(crate) hidden: usize,
@@ -138,20 +135,20 @@ pub(crate) struct GruWeights {
     /// GEMVs with a row lookup.
     embed_proj: Box<[f32]>,
     /// [3H, 128] cond-half of the GRU input weights.
-    w_ic: Mat<f32>,
+    w_ic: RowMajor,
     /// [3H] input biases with the r and z hidden biases folded in:
     /// b_ir + b_hr, b_iz + b_hz, b_in.  b_hn stays separate (it sits
     /// inside `r * (...)`).
     b_gate: Box<[f32]>,
     /// [3H, H] GRU hidden weights.
-    w_h: Mat<f32>,
+    w_h: RowMajor,
     /// [H] n-gate hidden bias.
     b_hn: Box<[f32]>,
     /// [FC, H] dual-FC layer 1; [256, FC] dual-FC layer 2.
-    fc1_weight: Mat<f32>,
+    fc1_weight: RowMajor,
     fc1_bias: Box<[f32]>,
     /// fc2 output is always MU_CHANNELS=256 regardless of hidden size.
-    fc2_weight: Mat<f32>,
+    fc2_weight: RowMajor,
     fc2_bias: Box<[f32]>,
 }
 
@@ -205,15 +202,15 @@ impl GruWeights {
             hidden,
             dual_fc_hidden,
             embed_proj,
-            w_ic: Mat::from_fn(gate_rows, COND_DIM, |row, j| {
+            w_ic: RowMajor::from_fn(gate_rows, COND_DIM, |row, j| {
                 stacked(&w_i, INPUT, row, EMBED_DIM + j)
-            }),
+            })?,
             b_gate,
-            w_h: Mat::from_fn(gate_rows, hidden, |row, j| stacked(&w_h, hidden, row, j)),
+            w_h: RowMajor::from_fn(gate_rows, hidden, |row, j| stacked(&w_h, hidden, row, j))?,
             b_hn: b_hn.into_boxed_slice(),
-            fc1_weight: load_matrix_faer(dir, "fc1_weight.bin", dual_fc_hidden, hidden)?,
+            fc1_weight: load_matrix(dir, "fc1_weight.bin", dual_fc_hidden, hidden)?,
             fc1_bias: load_f32s(dir, "fc1_bias.bin", dual_fc_hidden)?.into_boxed_slice(),
-            fc2_weight: load_matrix_faer(dir, "fc2_weight.bin", MU_CHANNELS, dual_fc_hidden)?,
+            fc2_weight: load_matrix(dir, "fc2_weight.bin", MU_CHANNELS, dual_fc_hidden)?,
             fc2_bias: load_f32s(dir, "fc2_bias.bin", MU_CHANNELS)?.into_boxed_slice(),
         })
     }
@@ -252,7 +249,7 @@ impl GruWorkspace {
 /// GRU input gates.  Must be called once per frame before the
 /// `gru_step` loop, whenever `cond` changes.
 pub(crate) fn precompute_cond(cond: &[f32], w: &GruWeights, s: &mut GruWorkspace) {
-    faer_gemv(&w.w_ic, cond, &mut s.cond_gate);
+    gemv(&w.w_ic, cond, &mut s.cond_gate);
     for (v, &b) in s.cond_gate.iter_mut().zip(w.b_gate.iter()) {
         *v += b;
     }
@@ -279,7 +276,7 @@ pub(crate) fn gru_step(prev_mu: u8, h: &mut [f32], w: &GruWeights, s: &mut GruWo
     let mu = usize::from(prev_mu);
     let embed_gate = &w.embed_proj[mu * gate_rows..(mu + 1) * gate_rows];
 
-    faer_gemv(&w.w_h, h, &mut s.hidden_gate);
+    gemv(&w.w_h, h, &mut s.hidden_gate);
     for ((g, &c), &e) in s.gate.iter_mut().zip(s.cond_gate.iter()).zip(embed_gate) {
         *g = c + e;
     }
@@ -299,13 +296,13 @@ pub(crate) fn gru_step(prev_mu: u8, h: &mut [f32], w: &GruWeights, s: &mut GruWo
     }
 
     // dual FC: a = tanh(fc1 @ h' + fc1_bias)
-    faer_gemv(&w.fc1_weight, h, &mut s.a);
+    gemv(&w.fc1_weight, h, &mut s.a);
     for (v, &b) in s.a.iter_mut().zip(w.fc1_bias.iter()) {
         *v = (*v + b).tanh();
     }
 
     // logits = fc2 @ a + fc2_bias
-    faer_gemv(&w.fc2_weight, &s.a, &mut s.logits);
+    gemv(&w.fc2_weight, &s.a, &mut s.logits);
     for (v, &b) in s.logits.iter_mut().zip(w.fc2_bias.iter()) {
         *v += b;
     }
@@ -322,22 +319,83 @@ pub(crate) fn gru_step(prev_mu: u8, h: &mut [f32], w: &GruWeights, s: &mut GruWo
     best_i as u8
 }
 
-/// Matrix-vector product: out = W * x, written into `out`.
-/// faer handles SIMD dispatch (AVX2+FMA on x86-64, NEON on aarch64)
-/// via its pulp backend at runtime.
-fn faer_gemv(w: &Mat<f32>, x: &[f32], out: &mut [f32]) {
-    let nrows = w.nrows();
-    let ncols = w.ncols();
-    let x_ref = MatRef::<f32>::from_column_major_slice(x, ncols, 1);
-    let out_mut = MatMut::<f32>::from_column_major_slice_mut(out, nrows, 1);
-    faer::linalg::matmul::matmul(
-        out_mut,
-        Accum::Replace,
-        w.as_ref(),
-        x_ref,
-        1.0_f32,
-        Par::Seq,
-    );
+/// Rows `gemv` computes together, so each `x` chunk load feeds several
+/// rows and the FMA chains are independent.
+const ROW_BLOCK: usize = 8;
+
+/// Row-major [rows, cols] weight matrix for `gemv`.  `rows` is a
+/// multiple of `ROW_BLOCK` (checked at load).
+struct RowMajor {
+    cols: usize,
+    data: Box<[f32]>,
+}
+
+impl RowMajor {
+    fn from_fn(
+        rows: usize,
+        cols: usize,
+        f: impl Fn(usize, usize) -> f32,
+    ) -> Result<Self, VocoderError> {
+        if !rows.is_multiple_of(ROW_BLOCK) {
+            return Err(VocoderError::Init(format!(
+                "weight shape [{rows}, {cols}]: rows must be a multiple of {ROW_BLOCK}"
+            )));
+        }
+        let data = (0..rows)
+            .flat_map(|i| (0..cols).map(move |j| (i, j)))
+            .map(|(i, j)| f(i, j))
+            .collect();
+        Ok(Self { cols, data })
+    }
+}
+
+/// Matrix-vector product: out = W * x.  Hand-written on pulp (runtime
+/// SIMD dispatch: AVX2+FMA on x86-64, NEON on aarch64); row blocking
+/// beats a general matmul at these small sizes.
+fn gemv(w: &RowMajor, x: &[f32], out: &mut [f32]) {
+    Arch::new().dispatch(Gemv { w, x, out });
+}
+
+/// `gemv` arguments, as a `pulp` SIMD kernel.
+struct Gemv<'a> {
+    w: &'a RowMajor,
+    x: &'a [f32],
+    out: &'a mut [f32],
+}
+
+impl WithSimd for Gemv<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, simd: S) {
+        let Self { w, x, out } = self;
+        debug_assert_eq!(x.len(), w.cols);
+        let (x_head, x_tail) = S::as_simd_f32s(x);
+        for (block, out) in w
+            .data
+            .chunks_exact(w.cols * ROW_BLOCK)
+            .zip(out.as_chunks_mut::<ROW_BLOCK>().0)
+        {
+            let rows: [&[f32]; ROW_BLOCK] =
+                std::array::from_fn(|r| &block[r * w.cols..(r + 1) * w.cols]);
+            let heads = rows.map(|row| S::as_simd_f32s(row).0);
+            let mut acc = [simd.splat_f32s(0.0); ROW_BLOCK];
+            for (c, &xc) in x_head.iter().enumerate() {
+                for (a, head) in acc.iter_mut().zip(&heads) {
+                    *a = simd.mul_add_f32s(head[c], xc, *a);
+                }
+            }
+            for ((o, a), row) in out.iter_mut().zip(acc).zip(rows) {
+                let tail = &row[row.len() - x_tail.len()..];
+                *o = simd.reduce_sum_f32s(a)
+                    + tail
+                        .iter()
+                        .zip(x_tail)
+                        .map(|(&wv, &xv)| wv * xv)
+                        .sum::<f32>();
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -615,19 +673,15 @@ fn load_f32s(dir: &Path, name: &str, len: usize) -> Result<Vec<f32>, VocoderErro
     Ok(bytes.as_chunks::<4>().0.iter().map(le_f32).collect())
 }
 
-/// Load a [nrows × ncols] weight matrix from a row-major f32 LE binary file
-/// into a column-major `faer::Mat<f32>`.  The layout conversion (not a
-/// mathematical transpose) lets faer's GEMV kernel access columns contiguously.
-fn load_matrix_faer(
+/// Load a [nrows × ncols] row-major weight matrix.
+fn load_matrix(
     dir: &Path,
     name: &str,
     nrows: usize,
     ncols: usize,
-) -> Result<Mat<f32>, VocoderError> {
+) -> Result<RowMajor, VocoderError> {
     let floats = load_f32s(dir, name, nrows * ncols)?;
-    Ok(Mat::<f32>::from_fn(nrows, ncols, |i, j| {
-        floats[i * ncols + j]
-    }))
+    RowMajor::from_fn(nrows, ncols, |i, j| floats[i * ncols + j])
 }
 
 /// Parse `meta.json` from the weights directory, validate fixed dimensions,

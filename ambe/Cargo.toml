@@ -29,7 +29,7 @@ tracing.workspace = true
 tract-onnx = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
-faer = "0.24.0"
+pulp = "0.22.3"
 
 [dev-dependencies]
 anyhow.workspace = true
