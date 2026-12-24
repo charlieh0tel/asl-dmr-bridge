@@ -1207,14 +1207,27 @@ async fn tx_timeout_enforced_on_audio_backlog() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rx_allowed_during_tx_lockout() {
     let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
+    // One FM frame period: the stuck key keeps sending at this rate.
+    const FM_FRAME: Duration = Duration::from_millis(20);
     run_stuck_key_past_timeout(&mut m, &mut dmrd_out_rx).await;
     m.on_dmrd(&header_dmrd(0x77)).await;
     assert!(matches!(m.state, PttState::Rx(_)));
-    // RX ending must not clear the lockout: a still-stuck key stays
-    // blocked once the state returns to Idle.
-    m.state = PttState::Idle;
+    // RX ending (terminator, then hang expiry) must not clear the
+    // lockout: a still-stuck key stays blocked once back in Idle.
+    m.on_audio(&voice_audio()).await;
+    m.on_dmrd(&terminator_dmrd(0x77)).await;
+    assert!(matches!(m.state, PttState::RxHang(_)));
+    while matches!(m.state, PttState::RxHang(_)) {
+        tokio::time::sleep(FM_FRAME).await;
+        m.on_audio(&voice_audio()).await;
+        if Instant::now() >= m.deadline() {
+            m.on_timeout().await;
+        }
+    }
+    assert!(matches!(m.state, PttState::Idle));
     m.on_audio(&voice_audio()).await;
     assert!(matches!(m.state, PttState::Idle));
+    assert!(m.tx_lockout.is_some());
     assert!(dmrd_out_rx.try_recv().is_none());
 }
 
