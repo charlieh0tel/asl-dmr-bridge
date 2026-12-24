@@ -19,6 +19,8 @@ use tract_onnx::pb;
 use tract_onnx::prelude::Framework;
 use tract_onnx::prelude::InferenceModelExt;
 use tract_onnx::prelude::IntoTensor;
+use tract_onnx::prelude::SimpleState;
+use tract_onnx::prelude::TValue;
 use tract_onnx::prelude::Tensor;
 use tract_onnx::prelude::TypedModel;
 use tract_onnx::prelude::TypedRunnableModel;
@@ -797,31 +799,23 @@ impl NeuralDecoder {
             .next()
             .ok_or_else(|| VocoderError::Decode("frame model returned no outputs".into()))?;
 
-        // Run step model PCM_SAMPLES/step_stride times to produce one PCM frame.
+        // Run step model PCM_SAMPLES/step_stride times to produce one PCM
+        // frame.  One run state for the frame (`SimplePlan::run` builds a
+        // fresh one per call; it is not `Send`, so it can't live in
+        // `self`).  h_out feeds the next step's h_in as-is; `self.h` is
+        // synced once per frame.
         let mut prev_mu = self.prev_mu;
         let mut out = [0i16; PCM_SAMPLES];
         let t_step = Instant::now();
         let use_sampling = self.step_has_logits && self.sample_temperature > 0.0;
+        let mut step_state = SimpleState::new(&self.step_plan)
+            .map_err(|e| VocoderError::Decode(format!("step state: {e}")))?;
+        let mut h_in: TValue = self.h.clone().into_tensor().into();
         for chunk in out.chunks_exact_mut(self.step_stride) {
             let mu_tensor = tract_ndarray::arr1(&[prev_mu]).into_tensor();
-            let h_tensor = self.h.clone().into_tensor();
-            let step_out = self
-                .step_plan
-                .run(tvec![mu_tensor.into(), cond_val.clone(), h_tensor.into()])
+            let step_out = step_state
+                .run(tvec![mu_tensor.into(), cond_val.clone(), h_in])
                 .map_err(|e| VocoderError::Decode(format!("step inference: {e}")))?;
-
-            let h_slice = step_out[1]
-                .as_slice::<f32>()
-                .map_err(|e| VocoderError::Decode(format!("h_out: {e}")))?;
-            let h_out = self.h.as_slice_mut().expect("h contiguous");
-            if h_slice.len() != h_out.len() {
-                return Err(VocoderError::Decode(format!(
-                    "h_out size mismatch: model {} vs expected {}",
-                    h_slice.len(),
-                    h_out.len(),
-                )));
-            }
-            h_out.copy_from_slice(h_slice);
 
             let next_mu: i64 = if use_sampling {
                 let logits = step_out[2]
@@ -838,7 +832,23 @@ impl NeuralDecoder {
                 *s = ulaw_decode(next_mu as u8);
             }
             prev_mu = next_mu;
+            h_in = step_out
+                .into_iter()
+                .nth(1)
+                .ok_or_else(|| VocoderError::Decode("step model returned no h_out".into()))?;
         }
+        let h_slice = h_in
+            .as_slice::<f32>()
+            .map_err(|e| VocoderError::Decode(format!("h_out: {e}")))?;
+        let h = self.h.as_slice_mut().expect("h contiguous");
+        if h_slice.len() != h.len() {
+            return Err(VocoderError::Decode(format!(
+                "h_out size mismatch: model {} vs expected {}",
+                h_slice.len(),
+                h.len(),
+            )));
+        }
+        h.copy_from_slice(h_slice);
         self.step_ns += t_step.elapsed().as_nanos() as u64;
         self.frames_timed += 1;
         self.prev_mu = prev_mu;
