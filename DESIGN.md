@@ -397,11 +397,16 @@ or terminator (if Tx) so the peer sees a graceful end.  The
 consumers (Homebrew session, USRP tx) do not exit on cancel: they
 keep forwarding, unpaced, until voice_task drops its senders or
 `SHUTDOWN_DRAIN` elapses, so the terminator and unkey actually
-reach the wire.  Codec calls keep running after cancel for the same
-budget (`VoiceConfig::shutdown_drain`), so the final partial TX burst,
-the encoder tail and the RX decoder tail go out before the
-terminator / unkey; past the budget they return `Cancelled` and the
-terminator / unkey are sent without them.
+reach the wire.  Codec calls keep running after cancel for
+`CODEC_SHUTDOWN_BUDGET` (`VoiceConfig::shutdown_drain`, anchored no
+later than on_shutdown), so the final partial TX burst, the encoder
+tail and the RX decoder tail go out before the terminator / unkey;
+past the budget they return `Cancelled` and the terminator / unkey
+are sent without them.  `SHUTDOWN_DRAIN` is the codec budget plus
+`SHUTDOWN_DRAIN_MARGIN`: with a wedged backend the terminator /
+unkey are queued only as the codec budget expires, so the consumers
+must outlast it.  `SHUTDOWN_TIMEOUT` is separate: it bounds the
+runtime's wait for leftover blocking work after all branches return.
 
 `voice_task` is an infallible `async fn` that dispatches events
 (on_dmrd / on_usrp / on_timeout / on_shutdown) to the PttMachine.
@@ -493,9 +498,9 @@ The class policies are enforced on the producer side:
   homebrew side queues control frames rather than dropping them,
   which costs a little memory but never corrupts call semantics.
 
-**Shutdown abandons codec work past SHUTDOWN_DRAIN.** A codec call in
-flight at cancel (or issued by on_shutdown) is awaited until the
-post-cancel budget expires, then voice_task stops waiting and sends
+**Shutdown abandons codec work past CODEC_SHUTDOWN_BUDGET.** A codec
+call in flight at cancel (or issued by on_shutdown) is awaited until
+the post-cancel budget expires, then voice_task stops waiting and sends
 the terminator / unkey without it.  The codec thread is detached: a
 backend still blocked in I/O at process exit is simply torn down.
 

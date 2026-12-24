@@ -168,6 +168,10 @@ shutdown all run together.  Stub vocoder returns fixed PCM / AMBE.
 - `dmr_wire::voice::tests::cancel_flush_bounded_by_shutdown_drain`:
   a flush stuck past `shutdown_drain` is abandoned; the unkey still
   goes out.
+- `usrp::tests::unkey_reaches_peer_when_codec_wedged_at_shutdown`:
+  voice_task with a decoder flush wedged past the codec budget,
+  feeding the real USRP tx_task whose drain is the codec budget plus
+  `SHUTDOWN_DRAIN_MARGIN`; the unkey still reaches the FM peer.
 - `dmr_wire::voice::tests::blocking_decode_does_not_stall_runtime`:
   on a single-threaded runtime, a decoder that blocks its thread
   for 100 ms per frame does not stop other tasks from running.
