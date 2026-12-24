@@ -10,6 +10,7 @@
 //!   payload(variable)
 
 pub mod rates;
+pub mod serial;
 
 /// Frame start sentinel (every packet begins with this byte).
 pub const START_BYTE: u8 = 0x61;

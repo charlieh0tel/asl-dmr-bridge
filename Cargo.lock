@@ -835,7 +835,9 @@ version = "2.29.7"
 dependencies = [
  "dmr-types",
  "proptest",
+ "serialport",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

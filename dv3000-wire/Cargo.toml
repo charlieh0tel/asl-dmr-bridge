@@ -5,9 +5,17 @@ edition.workspace = true
 license.workspace = true
 description = "DV3000 wire-protocol parser and packet builders for DVSI AMBE-3000 devices."
 
+[features]
+# `SerialIo` impl for `serialport` ports (real ThumbDV devices).
+serialport = ["dep:serialport"]
+# Exposes `serial::fake::FakePort` for consumers' transport tests.
+testing = []
+
 [dependencies]
 dmr-types.workspace = true
+serialport = { workspace = true, optional = true }
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

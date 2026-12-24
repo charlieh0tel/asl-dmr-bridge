@@ -9,7 +9,7 @@ description = "UDP DV3000 vocoder server: ThumbDV chip or in-process software ba
 default = ["thumbdv"]
 # UDP-to-serial relay for a ThumbDV (or any DVSI AMBE-3000R over a
 # serial port).  https://wuwt.myshopify.com/products/thumbdv-tm-
-thumbdv = ["dep:serialport"]
+thumbdv = ["dep:serialport", "dv3000-wire/serialport"]
 # Software vocoder backends.  `neural` implies dynarmic because the
 # neural backend's decode delegates to dynarmic.
 dynarmic = ["ambe/dynarmic"]
@@ -25,6 +25,9 @@ dv3000-wire.workspace = true
 serialport = { workspace = true, optional = true }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+dv3000-wire = { workspace = true, features = ["testing"] }
 
 [build-dependencies]
 clap = { workspace = true, features = ["derive", "std"] }

@@ -17,8 +17,14 @@ ambeserver --backend neural   --model-path path/to/model.onnx
 
 - **thumbdv** (default): byte-for-byte serial relay to a ThumbDV (or
   any DVSI AMBE-3000R over a serial port).  Clients init the chip
-  themselves at startup (`RESET` -> `RATEP` -> optional `GAIN`); the
-  proxy never parses, so chip-side semantics pass through unchanged.
+  themselves at startup (`RESET` -> `RATEP` -> optional `GAIN`).
+  Requests and replies pass through byte for byte, so chip-side
+  semantics are unchanged; the proxy only frames the serial stream
+  (`dv3000_wire::serial`, shared with the bridge's `thumbdv`
+  backend) to skip line garbage and stale replies.  A request the
+  chip doesn't answer within 100 ms (voice) / 2 s (control) is
+  logged and left unanswered, so the client times out as on packet
+  loss.
 
 - **dynarmic**: in-process software vocoder.  ambeserver fabricates
   the chip's responses for control packets (`RESET` -> `READY`,
