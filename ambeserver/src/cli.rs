@@ -1,5 +1,6 @@
 use clap::Parser;
 use clap::ValueEnum;
+use clap::builder::NonEmptyStringValueParser;
 
 const DEFAULT_BAUD: u32 = 460800;
 const DEFAULT_LISTEN: &str = "127.0.0.1:2460";
@@ -26,8 +27,13 @@ pub(crate) struct Args {
     #[arg(long, value_enum, default_value_t = Backend::ThumbDV)]
     pub(crate) backend: Backend,
     /// Serial device path (e.g. /dev/ttyUSB0).  Required when
-    /// `--backend thumbdv`.
-    #[arg(long, required_if_eq("backend", "thumbdv"))]
+    /// `--backend thumbdv`.  Empty is a usage error (exit 2) so an
+    /// unset `SERIAL` in the systemd unit isn't retried.
+    #[arg(
+        long,
+        required_if_eq("backend", "thumbdv"),
+        value_parser = NonEmptyStringValueParser::new()
+    )]
     pub(crate) serial: Option<String>,
     /// Baud rate (thumbdv backend only).
     #[arg(long, default_value_t = DEFAULT_BAUD)]
@@ -38,4 +44,17 @@ pub(crate) struct Args {
     /// UDP listen address.
     #[arg(long, default_value = DEFAULT_LISTEN)]
     pub(crate) listen: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_serial_is_usage_error() {
+        let err = Args::try_parse_from(["ambeserver", "--serial", ""])
+            .err()
+            .expect("empty --serial must be rejected");
+        assert_eq!(err.exit_code(), 2);
+    }
 }
