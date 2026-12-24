@@ -36,9 +36,11 @@ use super::dmrd::CallType;
 use super::dmrd::DMR_DATA_SIZE;
 use super::dmrd::Dmrd;
 use super::dmrd::FrameType;
-use super::dmrd::PACKET_SIZE;
+
+use outbound::DmrdOutSender;
 
 mod diagnostics;
+pub mod outbound;
 mod ptt;
 
 const DATA_TYPE_VOICE_HEADER: u8 = 1;
@@ -261,8 +263,7 @@ pub async fn voice_task(
     mut audio_rx: mpsc::Receiver<AudioFrame>,
     mut control_rx: mpsc::Receiver<ControlEvent>,
     audio_tx: mpsc::Sender<AudioFrame>,
-    dmrd_voice_out: mpsc::Sender<[u8; PACKET_SIZE]>,
-    dmrd_control_out: mpsc::UnboundedSender<[u8; PACKET_SIZE]>,
+    dmrd_out: DmrdOutSender,
     metadata_tx: mpsc::Sender<MetaEvent>,
     stats_tx: Option<mpsc::Sender<StatsEvent>>,
     callsign_lookup: Option<CallsignLookup>,
@@ -278,8 +279,7 @@ pub async fn voice_task(
         policy,
         vocoder,
         audio_tx,
-        dmrd_voice_out,
-        dmrd_control_out,
+        dmrd_out,
         metadata_tx,
         stats_tx,
         callsign_lookup,

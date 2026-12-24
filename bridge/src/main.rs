@@ -435,11 +435,10 @@ async fn async_main() -> anyhow::Result<()> {
     // spikes without dropping bursts.
     const AUDIO_OUT_DEPTH: usize = 64;
 
-    // DMRD output to the network.  Control packets (header,
-    // terminator, RPTPING, RPTCL) go through send().await and must
-    // not be dropped; keep a wider buffer so a brief homebrew_client
-    // stall (e.g. reconnect) doesn't starve them.
-    const DMRD_OUT_DEPTH: usize = 64;
+    // Max DMRD voice bursts queued to the network (64 x 60 ms =
+    // 3.84 s of audio); past that, voice bursts drop at the producer.
+    // Control packets (header, terminator) do not count against it.
+    const DMRD_OUT_VOICE_DEPTH: usize = 64;
 
     // FM-side rx -> voice task (USRP transport strips wire fields).
     let (audio_in_tx, audio_in_rx) = mpsc::channel(VOICE_IN_DEPTH);
@@ -447,12 +446,10 @@ async fn async_main() -> anyhow::Result<()> {
     // DMRD inbound: homebrew_client -> voice task.
     let (dmrd_in_tx, dmrd_in_rx) = mpsc::channel(VOICE_IN_DEPTH);
 
-    // DMRD outbound voice bursts: bounded, best-effort under backpressure.
-    let (dmrd_voice_out_tx, dmrd_voice_out_rx) = mpsc::channel(DMRD_OUT_DEPTH);
-
-    // DMRD outbound control packets: headers/terminators must not be
-    // dropped just because the bounded voice queue filled first.
-    let (dmrd_ctl_out_tx, dmrd_ctl_out_rx) = mpsc::unbounded_channel();
+    // DMRD outbound: voice task -> homebrew_client.  One FIFO so a
+    // stream's header -> voice -> terminator order holds on the wire;
+    // voice is budgeted (best-effort), control is never dropped.
+    let (dmrd_out_tx, dmrd_out_rx) = dmr_wire::voice::outbound::channel(DMRD_OUT_VOICE_DEPTH);
 
     // Voice PCM: voice task -> USRP tx (paced drain).
     let (audio_out_tx, audio_out_rx) = mpsc::channel(AUDIO_OUT_DEPTH);
@@ -529,8 +526,7 @@ async fn async_main() -> anyhow::Result<()> {
             audio_in_rx,
             voice_ctl_rx,
             audio_out_tx,
-            dmrd_voice_out_tx,
-            dmrd_ctl_out_tx,
+            dmrd_out_tx,
             metadata_tx,
             Some(stats_tx),
             callsign_lookup,
@@ -550,8 +546,7 @@ async fn async_main() -> anyhow::Result<()> {
             &config.network.password,
             profile.as_ref(),
             dmrd_in_tx,
-            dmrd_voice_out_rx,
-            dmrd_ctl_out_rx,
+            dmrd_out_rx,
             voice_ctl_tx,
             cancel.clone(),
         )

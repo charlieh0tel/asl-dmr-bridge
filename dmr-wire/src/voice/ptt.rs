@@ -63,6 +63,7 @@ use super::make_unkey_frame;
 use super::make_voice_frame;
 use super::matches_config;
 use super::new_stream_id;
+use super::outbound::DmrdOutSender;
 
 /// `std::sync::Mutex` (not tokio's async Mutex): the lock is held only
 /// inside `block_in_place`, never across an `.await` point.
@@ -172,8 +173,8 @@ pub(crate) struct PttMachine {
     config: VoiceConfig,
     vocoder: SharedVocoder,
     audio_tx: mpsc::Sender<AudioFrame>,
-    dmrd_voice_out: mpsc::Sender<[u8; PACKET_SIZE]>,
-    dmrd_control_out: mpsc::UnboundedSender<[u8; PACKET_SIZE]>,
+    /// Single ordered DMRD queue to the network; see `outbound`.
+    dmrd_out: DmrdOutSender,
     /// Out-of-band call metadata events destined for USRP TEXT
     /// frames (the bridge layer encodes to JSON).  try_send'd
     /// without backpressure: dropping a metadata frame is preferable
@@ -203,7 +204,7 @@ pub(crate) struct PttMachine {
 impl PttMachine {
     #[expect(
         clippy::too_many_arguments,
-        reason = "PttMachine owns both bounded voice and unbounded control DMR outputs alongside the existing voice-task wiring."
+        reason = "PttMachine owns the DMR, FM, metadata, and stats outputs alongside the existing voice-task wiring."
     )]
     pub(crate) fn new(
         config: VoiceConfig,
@@ -211,8 +212,7 @@ impl PttMachine {
         policy: PttPolicy,
         vocoder: Box<dyn Vocoder>,
         audio_tx: mpsc::Sender<AudioFrame>,
-        dmrd_voice_out: mpsc::Sender<[u8; PACKET_SIZE]>,
-        dmrd_control_out: mpsc::UnboundedSender<[u8; PACKET_SIZE]>,
+        dmrd_out: DmrdOutSender,
         metadata_tx: mpsc::Sender<MetaEvent>,
         stats_tx: Option<mpsc::Sender<StatsEvent>>,
         callsign_lookup: Option<CallsignLookup>,
@@ -237,8 +237,7 @@ impl PttMachine {
             config,
             vocoder: Mutex::new(vocoder),
             audio_tx,
-            dmrd_voice_out,
-            dmrd_control_out,
+            dmrd_out,
             metadata_tx,
             stats: StatsEmitter::new(stats_tx),
             callsign_lookup,
@@ -552,9 +551,9 @@ impl PttMachine {
         pkt.serialize()
     }
 
-    /// try_send + warn-on-full for the bounded DMRD voice channel.
+    /// try_send + warn-on-full for DMRD voice (bounded voice budget).
     /// Never awaits: if `homebrew_client::run` is in reconnect backoff,
-    /// nothing is draining `dmrd_voice_out` for up to BACKOFF_MAX (60 s),
+    /// nothing is draining `dmrd_out` for up to BACKOFF_MAX (60 s),
     /// and `connect_once` drains stale packets on reconnect anyway.
     /// Blocking here would freeze the whole voice task -- both
     /// directions, since `voice_task` is single-threaded over its
@@ -568,14 +567,14 @@ impl PttMachine {
         transcode_times: [Duration; FRAMES_PER_BURST],
         kind: &'static str,
     ) {
-        if self.dmrd_voice_out.try_send(pkt).is_ok() {
+        if let Err(e) = self.dmrd_out.try_send_voice(pkt) {
+            warn!(kind, "{e}, dropping packet");
+            self.stats
+                .frames_dropped(CallDirection::FmToDmr, FRAMES_PER_BURST);
+        } else {
             for t in transcode_times {
                 self.stats.voice_frame(CallDirection::FmToDmr, t);
             }
-        } else {
-            warn!(kind, "DMRD out channel full, dropping packet");
-            self.stats
-                .frames_dropped(CallDirection::FmToDmr, FRAMES_PER_BURST);
         }
     }
 
@@ -587,12 +586,13 @@ impl PttMachine {
             .frames_dropped(CallDirection::FmToDmr, FRAMES_PER_BURST);
     }
 
-    /// Headers and terminators define call boundaries.  Queue them on
-    /// a dedicated unbounded control path so they are never dropped by
-    /// bursty voice traffic filling the bounded voice queue.
+    /// Headers and terminators define call boundaries.  Queued as
+    /// control on the same FIFO as voice (so a terminator can never
+    /// overtake the last burst), but exempt from the voice budget so
+    /// they are never dropped by bursty voice traffic.
     fn send_control_dmrd(&self, pkt: [u8; PACKET_SIZE], kind: &'static str) {
-        if self.dmrd_control_out.send(pkt).is_err() {
-            warn!(kind, "DMRD control channel closed");
+        if let Err(e) = self.dmrd_out.send_control(pkt) {
+            warn!(kind, "{e}");
         }
     }
 

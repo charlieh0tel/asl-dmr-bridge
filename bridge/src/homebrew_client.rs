@@ -31,8 +31,8 @@ use crate::network::NetworkProfile;
 use dmr_types::DmrId;
 use dmr_types::REPEATER_ID_WIRE_LEN;
 use dmr_wire::dmrd::Dmrd;
-use dmr_wire::dmrd::PACKET_SIZE as DMRD_PACKET_SIZE;
 use dmr_wire::voice::ControlEvent;
+use dmr_wire::voice::outbound::DmrdOutReceiver;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NetworkError {
@@ -245,17 +245,12 @@ async fn send_rptcl(socket: &UdpSocket, dmr_id: DmrId) {
 /// Run the DMR network client with auto-reconnect.
 ///
 /// Returns Ok(()) on graceful shutdown (token cancelled).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "run wires the Homebrew session to inbound DMR, bounded voice out, unbounded control out, session-control notifications, and cancellation."
-)]
 pub(crate) async fn run(
     config: &RuntimeConfig,
     password: &SecretString,
     profile: &dyn NetworkProfile,
     dmrd_tx: mpsc::Sender<Dmrd>,
-    mut dmrd_voice_out_rx: mpsc::Receiver<[u8; DMRD_PACKET_SIZE]>,
-    mut dmrd_ctl_out_rx: mpsc::UnboundedReceiver<[u8; DMRD_PACKET_SIZE]>,
+    mut dmrd_out_rx: DmrdOutReceiver,
     control_tx: mpsc::Sender<ControlEvent>,
     cancel: CancellationToken,
 ) -> Result<(), NetworkError> {
@@ -267,8 +262,7 @@ pub(crate) async fn run(
             password,
             profile,
             dmrd_tx.clone(),
-            &mut dmrd_voice_out_rx,
-            &mut dmrd_ctl_out_rx,
+            &mut dmrd_out_rx,
             &control_tx,
             cancel.clone(),
         )
@@ -314,17 +308,12 @@ impl From<NetworkError> for ConnectError {
 
 /// Do one full auth+keepalive cycle.  Returns Ok(()) only on graceful
 /// cancel; any network-level issue returns Err.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "connect_once carries the full per-session wiring so reconnect preserves ownership of both outbound queues and the control channel."
-)]
 async fn connect_once(
     config: &RuntimeConfig,
     password: &SecretString,
     profile: &dyn NetworkProfile,
     dmrd_tx: mpsc::Sender<Dmrd>,
-    dmrd_voice_out_rx: &mut mpsc::Receiver<[u8; DMRD_PACKET_SIZE]>,
-    dmrd_ctl_out_rx: &mut mpsc::UnboundedReceiver<[u8; DMRD_PACKET_SIZE]>,
+    dmrd_out_rx: &mut DmrdOutReceiver,
     control_tx: &mpsc::Sender<ControlEvent>,
     cancel: CancellationToken,
 ) -> Result<(), ConnectError> {
@@ -368,21 +357,12 @@ async fn connect_once(
     info!("authenticated with master");
 
     // Drain stale outbound DMRD packets from a prior session.
-    while dmrd_voice_out_rx.try_recv().is_ok() {}
-    while dmrd_ctl_out_rx.try_recv().is_ok() {}
+    while dmrd_out_rx.try_recv().is_some() {}
     if control_tx.send(ControlEvent::NetworkReset).await.is_err() {
         return Ok(());
     }
 
-    let result = keepalive_loop(
-        &socket,
-        config,
-        &dmrd_tx,
-        dmrd_voice_out_rx,
-        dmrd_ctl_out_rx,
-        cancel.clone(),
-    )
-    .await;
+    let result = keepalive_loop(&socket, config, &dmrd_tx, dmrd_out_rx, cancel.clone()).await;
 
     // Best-effort RPTCL on any disconnect (clean or error).
     send_rptcl(&socket, config.peer.dmr_id).await;
@@ -488,8 +468,7 @@ async fn keepalive_loop(
     socket: &UdpSocket,
     config: &RuntimeConfig,
     dmrd_tx: &mpsc::Sender<Dmrd>,
-    dmrd_voice_out_rx: &mut mpsc::Receiver<[u8; DMRD_PACKET_SIZE]>,
-    dmrd_ctl_out_rx: &mut mpsc::UnboundedReceiver<[u8; DMRD_PACKET_SIZE]>,
+    dmrd_out_rx: &mut DmrdOutReceiver,
     cancel: CancellationToken,
 ) -> Result<(), NetworkError> {
     let mut buf = [0u8; MAX_RECV];
@@ -569,16 +548,11 @@ async fn keepalive_loop(
                     }
                 }
             }
-            pkt = dmrd_ctl_out_rx.recv() => {
-                let Some(pkt) = pkt else { return Ok(()) };
-                if let Err(e) = socket.send(&pkt).await {
-                    warn!("DMRD tx control error ({} bytes): {e}", pkt.len());
-                } else {
-                    debug!("DMRD tx control ({} bytes)", pkt.len());
-                }
-            }
-            pkt = dmrd_voice_out_rx.recv() => {
-                let Some(pkt) = pkt else { return Ok(()) };
+            // One FIFO for voice and control keeps each stream's
+            // header -> voice -> terminator order on the wire.
+            out = dmrd_out_rx.recv() => {
+                let Some(out) = out else { return Ok(()) };
+                let (kind, pkt) = (out.kind(), out.packet());
                 // Log-and-continue on send errors rather than tear
                 // down the session.  Most UDP send errors here are
                 // transient (route flap, kernel buffer full); the
@@ -587,10 +561,10 @@ async fn keepalive_loop(
                 // strictly better than triggering a reconnect (and
                 // its backoff sleep) for every late-network voice
                 // burst.
-                if let Err(e) = socket.send(&pkt).await {
-                    warn!("DMRD tx voice error ({} bytes): {e}", pkt.len());
+                if let Err(e) = socket.send(pkt).await {
+                    warn!("DMRD tx {kind} error ({} bytes): {e}", pkt.len());
                 } else {
-                    debug!("DMRD tx voice ({} bytes)", pkt.len());
+                    debug!("DMRD tx {kind} ({} bytes)", pkt.len());
                 }
             }
         }
@@ -600,6 +574,8 @@ async fn keepalive_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dmr_wire::dmrd::PACKET_SIZE as DMRD_PACKET_SIZE;
+    use dmr_wire::voice::outbound;
 
     const TEST_ID_BYTES: [u8; 4] = [0x00, 0x12, 0xD6, 0x87];
 
@@ -866,33 +842,71 @@ mod tests {
         keepalive_missed_limit = 3
     "#;
 
-    async fn run_keepalive_with_response(response: &[u8]) -> Result<(), NetworkError> {
+    /// Test config plus a connected (master, bridge) UDP socket pair.
+    async fn keepalive_rig() -> (RuntimeConfig, UdpSocket, UdpSocket) {
         use crate::config::Config;
         let parsed: Config = toml::from_str(KEEPALIVE_TEST_CONFIG).unwrap();
         let config = parsed.resolve(SecretString::from("test"), None);
         let master = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let bridge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let bridge_addr = bridge.local_addr().unwrap();
         bridge.connect(master.local_addr().unwrap()).await.unwrap();
+        (config, master, bridge)
+    }
 
-        master.send_to(response, bridge_addr).await.unwrap();
+    async fn run_keepalive_with_response(response: &[u8]) -> Result<(), NetworkError> {
+        let (config, master, bridge) = keepalive_rig().await;
+        master
+            .send_to(response, bridge.local_addr().unwrap())
+            .await
+            .unwrap();
 
         let (dmrd_tx, _dmrd_rx) = mpsc::channel(8);
         // Bind, don't drop: a dropped sender closes the channel and the
         // loop exits via the `None` arm before reading from the socket.
-        let (_voice_out_tx, mut voice_out_rx) = mpsc::channel(8);
-        let (_ctl_out_tx, mut ctl_out_rx) = mpsc::unbounded_channel();
+        let (_dmrd_out_tx, mut dmrd_out_rx) = outbound::channel(8);
         let cancel = CancellationToken::new();
+
+        keepalive_loop(&bridge, &config, &dmrd_tx, &mut dmrd_out_rx, cancel).await
+    }
+
+    #[tokio::test]
+    async fn keepalive_loop_sends_dmrd_out_in_queue_order() {
+        const VOICE_DEPTH: usize = 8;
+        let (config, master, bridge) = keepalive_rig().await;
+        let (dmrd_tx, _dmrd_rx) = mpsc::channel(8);
+        let (dmrd_out_tx, mut dmrd_out_rx) = outbound::channel(VOICE_DEPTH);
+        let header = [1u8; DMRD_PACKET_SIZE];
+        let voice = [[2u8; DMRD_PACKET_SIZE], [3u8; DMRD_PACKET_SIZE]];
+        let terminator = [4u8; DMRD_PACKET_SIZE];
+        dmrd_out_tx.send_control(header).unwrap();
+        for v in voice {
+            dmrd_out_tx.try_send_voice(v).unwrap();
+        }
+        dmrd_out_tx.send_control(terminator).unwrap();
+        // Closing the queue makes the loop return once it is drained.
+        drop(dmrd_out_tx);
 
         keepalive_loop(
             &bridge,
             &config,
             &dmrd_tx,
-            &mut voice_out_rx,
-            &mut ctl_out_rx,
-            cancel,
+            &mut dmrd_out_rx,
+            CancellationToken::new(),
         )
         .await
+        .unwrap();
+
+        let mut buf = [0u8; MAX_RECV];
+        let mut received = Vec::new();
+        for _ in 0..4 {
+            let (len, _) = master.recv_from(&mut buf).await.unwrap();
+            received.push(buf[..len].to_vec());
+        }
+        let expected: Vec<Vec<u8>> = [header, voice[0], voice[1], terminator]
+            .iter()
+            .map(|p| p.to_vec())
+            .collect();
+        assert_eq!(received, expected);
     }
 
     #[tokio::test]
