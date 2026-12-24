@@ -11,9 +11,6 @@ use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use dsp::biquad::BiquadCascade;
-use dsp::biquad::pre_encode_voice_8khz;
-
 use ambe::Codec;
 use ambe::SILENCE_FRAME;
 use ambe::VocoderError;
@@ -57,7 +54,6 @@ use super::DATA_TYPE_VOICE_TERMINATOR;
 use super::Direction;
 use super::FRAMES_PER_BURST;
 use super::PttDiagnostics;
-use super::PttPolicy;
 use super::SILENCE;
 use super::VoiceConfig;
 use super::build_dmrd;
@@ -273,8 +269,6 @@ pub(crate) struct PttMachine {
     /// Orthogonal to `state` so it survives RxHang -> Idle.
     ended_rx: Option<EndedRxStream>,
     diag: super::diagnostics::CallDiagnostics,
-    /// FM->DMR pre-encode filter; resets at TX call start.
-    pre_encode_filter: Option<BiquadCascade<3>>,
 }
 
 impl PttMachine {
@@ -285,7 +279,6 @@ impl PttMachine {
     pub(crate) fn new(
         config: VoiceConfig,
         diagnostics: PttDiagnostics,
-        policy: PttPolicy,
         vocoder: Codec,
         audio_tx: mpsc::Sender<AudioFrame>,
         dmrd_out: DmrdOutSender,
@@ -294,7 +287,6 @@ impl PttMachine {
         callsign_lookup: Option<CallsignLookup>,
         cancel: CancellationToken,
     ) -> Self {
-        let pre_encode_filter = policy.pre_encode_filter.then(pre_encode_voice_8khz);
         let diag = super::diagnostics::CallDiagnostics::new(diagnostics.pcm_record_dir);
         // Validate the configured callsign once: a non-empty value
         // that the TA encoder rejects (non-ASCII or >31 chars) means
@@ -324,7 +316,6 @@ impl PttMachine {
             tx_lockout: None,
             ended_rx: None,
             diag,
-            pre_encode_filter,
         }
     }
 
@@ -334,9 +325,6 @@ impl PttMachine {
 
     fn on_tx_call_start(&mut self, stream_id: u32) {
         self.diag.on_tx_start(stream_id);
-        if let Some(f) = self.pre_encode_filter.as_mut() {
-            f.reset();
-        }
     }
 
     fn on_tx_call_end(&mut self, stream_id: u32) {
@@ -489,10 +477,7 @@ impl PttMachine {
         .await
     }
 
-    async fn encode(&mut self, mut pcm: PcmFrame) -> Result<AmbeFrame, VocoderError> {
-        if let Some(f) = self.pre_encode_filter.as_mut() {
-            f.process_pcm(&mut pcm);
-        }
+    async fn encode(&self, pcm: PcmFrame) -> Result<AmbeFrame, VocoderError> {
         self.run_codec("encode", VocoderError::Encode, move |c| c.encode(&pcm))
             .await
     }

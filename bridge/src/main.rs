@@ -420,16 +420,8 @@ async fn async_main() -> anyhow::Result<()> {
         () = brandmeister_provision::provision(&config) => {}
     }
 
-    let dmr_to_fm_chain = audio::build_direction_chain(
-        &config.agc.dmr_to_fm,
-        &config.limiter.dmr_to_fm,
-        "DMR -> FM",
-    );
-    let fm_to_dmr_chain = audio::build_direction_chain(
-        &config.agc.fm_to_dmr,
-        &config.limiter.fm_to_dmr,
-        "FM -> DMR",
-    );
+    let dmr_to_fm_chain = audio::dmr_to_fm_chain(&config);
+    let fm_to_dmr_chain = audio::fm_to_dmr_chain(&config);
 
     // Optional callsign-lookup wired into voice_task: enriches USRP
     // TEXT call metadata with `call`/`name` fields when an inbound
@@ -536,10 +528,9 @@ async fn async_main() -> anyhow::Result<()> {
         vocoder
     })
     .await?;
-    vocoder.set_gain(
-        dsp::dB(config.gain.fm_to_dmr_db),
-        dsp::dB(config.gain.dmr_to_fm_db),
-    )?;
+    // Static gain runs in the audio chains for every backend; pin the
+    // codec's own gain (chip GAIN) at unity so it never stacks.
+    vocoder.set_gain(dsp::dB::UNITY, dsp::dB::UNITY)?;
 
     let voice_config = dmr_wire::voice::VoiceConfig {
         gateway: match config.dmr.gateway {
@@ -563,21 +554,9 @@ async fn async_main() -> anyhow::Result<()> {
         color_code: config.peer.color_code,
         callsign: config.peer.callsign.as_str().to_string(),
     };
-    info!(
-        fm_to_dmr_db = config.gain.fm_to_dmr_db,
-        dmr_to_fm_db = config.gain.dmr_to_fm_db,
-        "static gain applied via vocoder"
-    );
     let voice_diagnostics = dmr_wire::voice::PttDiagnostics {
         pcm_record_dir: config.diagnostics.pcm_record_dir.clone(),
     };
-    let voice_policy = dmr_wire::voice::PttPolicy {
-        pre_encode_filter: config.encode_filter.enabled,
-    };
-    info!(
-        enabled = config.encode_filter.enabled,
-        "FM->DMR pre-encode filter"
-    );
 
     // Each branch is its own task, so a slow branch (codec stall,
     // blocking reload) cannot starve the others' timers and sockets.
@@ -601,7 +580,6 @@ async fn async_main() -> anyhow::Result<()> {
                 vocoder,
                 voice_config,
                 voice_diagnostics,
-                voice_policy,
                 cancel,
             )
             .await?;
@@ -694,6 +672,7 @@ async fn async_main() -> anyhow::Result<()> {
             remote_addr,
             byte_swap,
             fm_to_dmr_chain,
+            config.dmr.fm_idle_timeout,
             cancel.clone(),
         ),
     );

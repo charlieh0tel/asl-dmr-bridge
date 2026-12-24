@@ -118,13 +118,13 @@ pub(crate) struct Config {
     /// Section absent = all diagnostics off.
     #[serde(default)]
     pub(crate) diagnostics: DiagnosticsConfig,
-    /// FM->DMR pre-encode voice-band filter (HP4 @ 250 Hz + LP2 @
-    /// 3000 Hz).  Default off; set `enabled = true` to activate.
+    /// FM->DMR voice-band filter (HP4 @ 250 Hz + LP2 @ 3000 Hz), run
+    /// in the audio chain after the static trim and before AGC.
+    /// Default off; set `enabled = true` to activate.
     #[serde(default)]
     pub(crate) encode_filter: EncodeFilterConfig,
-    /// Static dB gain applied in each direction.  Backend-agnostic
-    /// (works with neural and dynarmic, which ignore the DV3000
-    /// chip-side `vocoder.gain_*_db`).
+    /// Static dB trim applied in each direction: the first audio-
+    /// chain stage, in software for every vocoder backend.
     #[serde(default)]
     pub(crate) gain: GainConfig,
     /// Per-direction brick-wall peak limiter applied after AGC.
@@ -138,11 +138,10 @@ pub(crate) struct Config {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct GainConfig {
-    /// dB applied to USRP-rx PCM just before the vocoder encode
-    /// step.
+    /// dB applied to USRP-rx PCM ahead of the voice filter, AGC and
+    /// limiter.
     pub(crate) fm_to_dmr_db: f32,
-    /// dB applied to vocoder-decoded PCM just after decode (before
-    /// AGC and the USRP-tx send).
+    /// dB applied to vocoder-decoded PCM ahead of AGC and limiter.
     pub(crate) dmr_to_fm_db: f32,
 }
 

@@ -1,8 +1,3 @@
-use std::sync::Arc;
-use std::sync::Mutex;
-
-use dsp::biquad::pre_encode_voice_8khz;
-
 use super::outbound;
 use super::outbound::DmrdOutReceiver;
 use super::outbound::Outbound;
@@ -53,21 +48,6 @@ struct PanickingEncoder;
 impl Encoder for PanickingEncoder {
     fn encode(&mut self, _pcm: &PcmFrame) -> Result<AmbeFrame, ambe::VocoderError> {
         panic!("simulated vocoder panic")
-    }
-    fn set_gain(&mut self, _in_db: dsp::dB) -> Result<(), ambe::VocoderError> {
-        Ok(())
-    }
-}
-
-/// Records every PCM frame passed to `encode` for post-hoc inspection.
-struct SpyEncoder {
-    recorded: Arc<Mutex<Vec<PcmFrame>>>,
-}
-
-impl Encoder for SpyEncoder {
-    fn encode(&mut self, pcm: &PcmFrame) -> Result<AmbeFrame, ambe::VocoderError> {
-        self.recorded.lock().unwrap().push(*pcm);
-        Ok([0u8; AMBE_FRAME_SIZE])
     }
     fn set_gain(&mut self, _in_db: dsp::dB) -> Result<(), ambe::VocoderError> {
         Ok(())
@@ -190,7 +170,6 @@ fn make_machine_with_codec(codec: Codec, callsign_lookup: Option<CallsignLookup>
     let m = PttMachine::new(
         cfg,
         PttDiagnostics::default(),
-        PttPolicy::default(),
         codec,
         audio_tx,
         dmrd_out,
@@ -367,7 +346,6 @@ async fn rx_seq_gap_counts_dropped_ambe_frames() {
     let mut m = PttMachine::new(
         test_voice_config(),
         PttDiagnostics::default(),
-        PttPolicy::default(),
         Codec::joint(StubVocoder),
         audio_tx,
         dmrd_out,
@@ -604,7 +582,6 @@ fn make_machine_with_callsign(callsign: &str) -> TestMachine {
     let m = PttMachine::new(
         cfg,
         PttDiagnostics::default(),
-        PttPolicy::default(),
         Codec::joint(StubVocoder),
         audio_tx,
         dmrd_out,
@@ -806,7 +783,6 @@ async fn rx_new_stream_header_ends_old_call_first() {
     let mut m = PttMachine::new(
         test_voice_config(),
         PttDiagnostics::default(),
-        PttPolicy::default(),
         Codec::split(Box::new(StubVocoder), Box::new(TailDecoder)),
         audio_tx,
         dmrd_out,
@@ -1329,7 +1305,6 @@ fn make_machine_with_stats() -> (
     let m = PttMachine::new(
         test_voice_config(),
         PttDiagnostics::default(),
-        PttPolicy::default(),
         Codec::joint(StubVocoder),
         audio_tx,
         dmrd_out,
@@ -1513,7 +1488,6 @@ impl Rig {
             codec,
             cfg,
             PttDiagnostics::default(),
-            PttPolicy::default(),
             cancel.clone(),
         ));
         Self {
@@ -1677,134 +1651,6 @@ async fn tx_network_reset_drops_active_call() {
     assert_ne!(restarted.stream_id, hdr.stream_id);
 }
 
-// --- Pre-encode filter integration tests ---
-
-/// Continuous-phase sine wave as an AudioFrame starting at `frame_idx * VOICE_SAMPLES`.
-fn sine_frame(freq: f32, frame_idx: usize) -> AudioFrame {
-    let fs = 8000.0_f32;
-    let amp = 20000.0_f32;
-    let mut samples = [0i16; VOICE_SAMPLES];
-    let offset = frame_idx * VOICE_SAMPLES;
-    for (i, s) in samples.iter_mut().enumerate() {
-        let t = (offset + i) as f32 / fs;
-        *s = (amp * (std::f32::consts::TAU * freq * t).sin()) as i16;
-    }
-    AudioFrame {
-        keyup: true,
-        samples: Some(samples),
-        dmr_stream_id: None,
-    }
-}
-
-fn pcm_rms(frames: &[PcmFrame]) -> f32 {
-    let n = frames.len() * VOICE_SAMPLES;
-    let sum_sq: f64 = frames
-        .iter()
-        .flat_map(|f| f.iter().copied())
-        .map(|s| (s as f64) * (s as f64))
-        .sum();
-    ((sum_sq / n as f64) as f32).sqrt()
-}
-
-/// Build a machine with `pre_encode_filter = true` and a spy vocoder,
-/// drive 30 frames of a sine at `freq`, and return the RMS of the
-/// settled tail (last 9 encode inputs = 3 bursts).
-async fn measure_filtered_rms(freq: f32) -> f32 {
-    let recorded: Arc<Mutex<Vec<PcmFrame>>> = Arc::new(Mutex::new(Vec::new()));
-    let (audio_tx, _audio_rx) = mpsc::channel(64);
-    let (dmrd_out, _dmrd_out_rx) = outbound::channel(64);
-    let (metadata_tx, _metadata_rx) = mpsc::channel(16);
-    let mut m = PttMachine::new(
-        test_voice_config(),
-        PttDiagnostics::default(),
-        PttPolicy {
-            pre_encode_filter: true,
-        },
-        with_encoder(SpyEncoder {
-            recorded: recorded.clone(),
-        }),
-        audio_tx,
-        dmrd_out,
-        metadata_tx,
-        None,
-        None,
-        CancellationToken::new(),
-    );
-    for i in 0..30 {
-        m.on_audio(&sine_frame(freq, i)).await;
-    }
-    let guard = recorded.lock().unwrap();
-    // Last 9 frames = 3 settled bursts; encode is awaited inline so
-    // guard is fully populated by the time on_audio returns.
-    let tail: Vec<PcmFrame> = guard[guard.len() - 9..].to_vec();
-    pcm_rms(&tail)
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pre_encode_filter_attenuates_sub_100hz() {
-    // Verify the filter is wired into the encode path: 100 Hz input
-    // (well below the 250 Hz HP cutoff) must be >10x attenuated
-    // relative to 1 kHz midband.
-    let rms_100 = measure_filtered_rms(100.0).await;
-    let rms_1k = measure_filtered_rms(1000.0).await;
-    let ratio = rms_100 / rms_1k;
-    assert!(
-        ratio < 0.1,
-        "100 Hz / 1 kHz ratio {ratio:.3} >= 0.1; filter may not be applied"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pre_encode_filter_output_matches_direct_filter() {
-    // Drive FRAMES_PER_BURST frames through the machine and a reference
-    // filter in parallel; assert sample-exact agreement.  Detects dropped
-    // or reordered samples in the encode path that the RMS test would miss.
-    let recorded: Arc<Mutex<Vec<PcmFrame>>> = Arc::new(Mutex::new(Vec::new()));
-    let (audio_tx, _audio_rx) = mpsc::channel(16);
-    let (dmrd_out, _dmrd_out_rx) = outbound::channel(16);
-    let (metadata_tx, _metadata_rx) = mpsc::channel(16);
-    let mut m = PttMachine::new(
-        test_voice_config(),
-        PttDiagnostics::default(),
-        PttPolicy {
-            pre_encode_filter: true,
-        },
-        with_encoder(SpyEncoder {
-            recorded: recorded.clone(),
-        }),
-        audio_tx,
-        dmrd_out,
-        metadata_tx,
-        None,
-        None,
-        CancellationToken::new(),
-    );
-
-    // Reference filter: fresh construction matches the machine's reset-on-tx-start.
-    let mut ref_filter = pre_encode_voice_8khz();
-    let mut expected: Vec<PcmFrame> = Vec::new();
-    for i in 0..FRAMES_PER_BURST {
-        let frame = sine_frame(440.0, i);
-        let mut ref_pcm = frame.samples.unwrap();
-        ref_filter.process_pcm(&mut ref_pcm);
-        expected.push(ref_pcm);
-        m.on_audio(&frame).await;
-    }
-
-    let spy = recorded.lock().unwrap();
-    assert_eq!(
-        spy.len(),
-        FRAMES_PER_BURST,
-        "expected {FRAMES_PER_BURST} encoded frames"
-    );
-    for (i, (got, want)) in spy.iter().zip(expected.iter()).enumerate() {
-        assert_eq!(
-            got, want,
-            "frame {i}: spy output differs from reference filter"
-        );
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn integration_network_reset_restarts_tx_with_fresh_header() {
     let mut rig = Rig::start();
@@ -1844,7 +1690,6 @@ async fn vocoder_panic_cancels_voice_task() {
     let mut m = PttMachine::new(
         test_voice_config(),
         PttDiagnostics::default(),
-        PttPolicy::default(),
         with_encoder(PanickingEncoder),
         audio_tx,
         dmrd_out,

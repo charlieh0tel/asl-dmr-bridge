@@ -1,9 +1,9 @@
 //! IIR biquad filter (transposed Direct Form II) and a small fixed-N
-//! cascade.  Used by the FM->DMR pre-encode filter chain; coefficients
+//! cascade.  Used as the FM->DMR pre-encode filter stage; coefficients
 //! are caller-supplied so this crate stays free of any specific filter
 //! design.
 
-const FULL_SCALE: f32 = 32768.0;
+use crate::chain::PcmStage;
 
 /// Single biquad section with normalized coefficients (a0 == 1).
 /// `Biquad::new` divides through by a0 so callers can pass denormalized
@@ -74,17 +74,17 @@ impl<const N: usize> BiquadCascade<N> {
         }
         y
     }
+}
 
-    /// Filter a buffer of int16 PCM in place.  Each sample is scaled
-    /// to [-1, 1], run through the cascade, and re-quantized with
-    /// round-to-nearest and saturation: filter gain > 1 clamps to
-    /// the i16 range instead of wrapping.
-    pub fn process_pcm(&mut self, samples: &mut [i16]) {
-        for s in samples.iter_mut() {
-            let x = f32::from(*s) / FULL_SCALE;
-            let y = (self.process(x) * FULL_SCALE).round();
-            *s = y.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+impl<const N: usize> PcmStage for BiquadCascade<N> {
+    fn process(&mut self, frame: &mut [f32]) {
+        for x in frame {
+            *x = BiquadCascade::process(self, *x);
         }
+    }
+
+    fn reset(&mut self) {
+        BiquadCascade::reset(self);
     }
 }
 
@@ -150,11 +150,12 @@ mod tests {
     }
 
     #[test]
-    fn process_pcm_clamps_overflow() {
+    fn stage_clamps_overflow_in_chain() {
         // b0=2 doubles the output; verify we clamp instead of wrapping.
-        let mut c = BiquadCascade::new([Biquad::new(2.0, 0.0, 0.0, 1.0, 0.0, 0.0)]);
+        let c = BiquadCascade::new([Biquad::new(2.0, 0.0, 0.0, 1.0, 0.0, 0.0)]);
+        let mut chain = crate::chain::Chain::new(vec![Box::new(c)]);
         let mut buf = [20000i16, -20000];
-        c.process_pcm(&mut buf);
+        chain.process(&mut buf);
         assert_eq!(buf[0], i16::MAX);
         assert_eq!(buf[1], i16::MIN);
     }
