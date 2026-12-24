@@ -23,6 +23,6 @@ fn thumbdv_matches_golden() {
         .expect("thumbdv_golden.bin missing; generate via `gen_golden thumbdv`");
 
     let mut vocoder = ambe::open_thumbdv(&port, None).expect("open thumbdv");
-    let actual = decode_test_frames(vocoder.as_mut());
+    let actual = decode_test_frames(vocoder.decoder());
     assert_eq!(actual, golden);
 }

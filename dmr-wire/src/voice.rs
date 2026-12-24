@@ -1,7 +1,7 @@
 //! Unified half-duplex voice task with PTT state machine.
 //!
 //! Handles both DMR->ASL3 (RX/decode) and ASL3->DMR (TX/encode)
-//! with a single Vocoder instance.  PTT state determines direction;
+//! with a single `Codec`.  PTT state determines direction;
 //! only one can be active at a time.
 //!
 //! States: Idle -> Rx -> RxHang -> Idle, or Idle -> Tx -> Idle.
@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use ambe::Vocoder;
+use ambe::Codec;
 use dmr_events::CallsignLookup;
 use dmr_events::MetaEvent;
 use dmr_events::StatsEvent;
@@ -267,7 +267,7 @@ pub async fn voice_task(
     metadata_tx: mpsc::Sender<MetaEvent>,
     stats_tx: Option<mpsc::Sender<StatsEvent>>,
     callsign_lookup: Option<CallsignLookup>,
-    vocoder: Box<dyn Vocoder>,
+    vocoder: Codec,
     config: VoiceConfig,
     diagnostics: PttDiagnostics,
     policy: PttPolicy,

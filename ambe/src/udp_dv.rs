@@ -1,5 +1,5 @@
 //! UDP transport for DV3000 packets.  Shared by `AmbeServer` (the
-//! `Vocoder` impl) and `AmbeServerClient` (the lower-level
+//! `Encoder` + `Decoder` impl) and `AmbeServerClient` (the lower-level
 //! `ChipClient` impl) so both consumers share one bind / send /
 //! recv / parse path.
 //!

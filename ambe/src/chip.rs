@@ -1,9 +1,9 @@
 //! Low-level chip-control client API for the DVSI AMBE-3000R chip
 //! (ThumbDV).
 //!
-//! `Vocoder` covers the routine encode/decode-at-DMR-default-rate
+//! `Codec` covers the routine encode/decode-at-DMR-default-rate
 //! case.  This trait exposes the primitives the chip itself supports
-//! that don't fit in `Vocoder`: switching `RATEP` and `GAIN` mid-
+//! that don't fit in `Encoder` / `Decoder`: switching `RATEP` and `GAIN` mid-
 //! session, encoding at non-72-bit rates, and decoding the matching
 //! variable-bit-count input.
 //!
@@ -22,7 +22,7 @@ use dv3000_wire::TYPE_AMBE;
 
 /// Low-level access to a DVSI AMBE-3000R chip.  Use this when you
 /// need to switch rates mid-session or inspect non-72-bit AMBE
-/// responses.  For routine DMR encode/decode, `Vocoder` is simpler.
+/// responses.  For routine DMR encode/decode, `Codec` is simpler.
 pub trait ChipClient: Send {
     /// Reset the chip to default state and wait for the READY ack.
     /// Wipes codec state -- use at the start of a stream that needs

@@ -2,7 +2,7 @@
 //!
 //! Two impls share the same UDP transport (see [`crate::udp_dv`]):
 //!
-//! - [`AmbeServer`]: high-level [`Vocoder`] over the AMBEserver UDP
+//! - [`AmbeServer`]: high-level [`Encoder`] + [`Decoder`] over the AMBEserver UDP
 //!   proxy.  Initializes the chip for DMR (3600x2450) at connect.
 //! - [`AmbeServerClient`]: low-level [`ChipClient`] over the same
 //!   UDP transport.  Caller drives `RATEP` + `GAIN` directly.
@@ -11,7 +11,8 @@ use std::net::SocketAddr;
 
 use tracing::info;
 
-use crate::Vocoder;
+use crate::Decoder;
+use crate::Encoder;
 use crate::VocoderError;
 use crate::chip::ChipClient;
 use crate::chip::build_ambe_for_bits;
@@ -33,6 +34,11 @@ use dv3000_wire::is_ready;
 /// AMBEserver UDP client.
 pub(crate) struct AmbeServer {
     transport: UdpDvTransport,
+    /// Last-set encoder input gain; the chip's GAIN packet carries
+    /// both directions, so each side's `set_gain` resends both.
+    in_db: dsp::dB,
+    /// Last-set decoder output gain.
+    out_db: dsp::dB,
 }
 
 impl AmbeServer {
@@ -40,6 +46,8 @@ impl AmbeServer {
     pub(crate) fn connect(addr: SocketAddr) -> Result<Self, VocoderError> {
         let mut server = Self {
             transport: UdpDvTransport::connect(addr)?,
+            in_db: dsp::dB::UNITY,
+            out_db: dsp::dB::UNITY,
         };
         server.init()?;
         info!("connected to AMBEserver at {addr}");
@@ -63,9 +71,26 @@ impl AmbeServer {
 
         Ok(())
     }
+
+    fn send_gain(&mut self) -> Result<(), VocoderError> {
+        let in_byte = self.in_db.to_chip_byte();
+        let out_byte = self.out_db.to_chip_byte();
+        let response = self.transport.send_recv(&build_gain(in_byte, out_byte))?;
+        if !is_gain_ack(&response) {
+            return Err(VocoderError::Init(format!(
+                "expected GAIN ack, got {response:?}"
+            )));
+        }
+        info!("AMBEserver gain set: in={in_byte} dB, out={out_byte} dB");
+        Ok(())
+    }
 }
 
-impl Vocoder for AmbeServer {
+// [TODO] @charlieh0tel: send chip RESET if field testing shows
+// audible inter-stream artifacts; replay RATEP+gain after.  Until
+// then the traits' default no-op reset is correct.
+
+impl Encoder for AmbeServer {
     fn encode(&mut self, pcm: &PcmFrame) -> Result<AmbeFrame, VocoderError> {
         match self.transport.send_recv(&build_audio(pcm))? {
             Packet::Ambe(frame) => Ok(frame),
@@ -75,6 +100,13 @@ impl Vocoder for AmbeServer {
         }
     }
 
+    fn set_gain(&mut self, in_db: dsp::dB) -> Result<(), VocoderError> {
+        self.in_db = in_db;
+        self.send_gain()
+    }
+}
+
+impl Decoder for AmbeServer {
     fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
         // None -> CMODE LOST_FRAME packet so the chip ignores the
         // (placeholder) channel data and emits a predictor frame-
@@ -91,25 +123,9 @@ impl Vocoder for AmbeServer {
         }
     }
 
-    // [TODO] @charlieh0tel: send chip RESET if field testing shows
-    // audible inter-stream artifacts; replay RATEP+gain after.  Until
-    // then the trait's default no-op reset is correct.
-
-    fn set_gain(&mut self, in_db: dsp::dB, out_db: dsp::dB) -> Result<(), VocoderError> {
-        let in_byte = in_db.to_chip_byte();
-        let out_byte = out_db.to_chip_byte();
-        let response = self.transport.send_recv(&build_gain(in_byte, out_byte))?;
-        if !is_gain_ack(&response) {
-            return Err(VocoderError::Init(format!(
-                "expected GAIN ack, got {response:?}"
-            )));
-        }
-        tracing::info!(
-            "AMBEserver gain set: in={} dB, out={} dB",
-            in_byte,
-            out_byte
-        );
-        Ok(())
+    fn set_gain(&mut self, out_db: dsp::dB) -> Result<(), VocoderError> {
+        self.out_db = out_db;
+        self.send_gain()
     }
 }
 

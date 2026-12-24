@@ -6,6 +6,9 @@ Standalone encode / decode / roundtrip utility for AMBE+2 files.
 Supports all vocoder backends (thumbdv, ambeserver, dynarmic, neural)
 and both frame formats (`.ambe` channel-coded, `.bin` 49-bit source bits).
 See [FILE-FORMATS.md](FILE-FORMATS.md) for format details.
+Encoders / decoders with lookahead (neural) are flushed at end of
+input, so output carries their tail and can be a few frames longer
+than the input.
 
 ```
 cargo build --release -p ambe-tool --features thumbdv,dynarmic,neural

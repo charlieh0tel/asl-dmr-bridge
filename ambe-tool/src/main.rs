@@ -153,12 +153,12 @@ fn open_encoder(
     serial: &str,
     ambeserver: &str,
     model: Option<&Path>,
-) -> Result<Box<dyn ambe::Vocoder>> {
+) -> Result<Box<dyn ambe::Encoder>> {
     match backend {
         EncoderBackend::Thumbdv => {
             #[cfg(feature = "thumbdv")]
             {
-                return Ok(ambe::open_thumbdv(serial, None)?);
+                Ok(ambe::open_thumbdv(serial, None)?.into_encoder())
             }
             #[cfg(not(feature = "thumbdv"))]
             anyhow::bail!("thumbdv not compiled; rebuild with --features thumbdv")
@@ -167,12 +167,12 @@ fn open_encoder(
             let addr: SocketAddr = ambeserver
                 .parse()
                 .with_context(|| format!("parse --ambeserver {ambeserver}"))?;
-            Ok(ambe::open_ambeserver(addr)?)
+            Ok(ambe::open_ambeserver(addr)?.into_encoder())
         }
         EncoderBackend::Dynarmic => {
             #[cfg(feature = "dynarmic")]
             {
-                Ok(ambe::open_dynarmic())
+                Ok(ambe::open_dynarmic().into_encoder())
             }
             #[cfg(not(feature = "dynarmic"))]
             anyhow::bail!("dynarmic not compiled; rebuild with --features dynarmic")
@@ -181,7 +181,7 @@ fn open_encoder(
             #[cfg(feature = "neural")]
             {
                 let path = model.context("--encoder-model required for neural encoder")?;
-                return Ok(ambe::open_neural(path)?);
+                return Ok(ambe::open_neural_encoder(path)?);
             }
             #[cfg(not(feature = "neural"))]
             {
@@ -197,12 +197,12 @@ fn open_decoder(
     serial: &str,
     ambeserver: &str,
     decoder_dir: Option<&Path>,
-) -> Result<Box<dyn ambe::Vocoder>> {
+) -> Result<Box<dyn ambe::Decoder>> {
     match backend {
         DecoderBackend::Thumbdv => {
             #[cfg(feature = "thumbdv")]
             {
-                return Ok(ambe::open_thumbdv(serial, None)?);
+                Ok(ambe::open_thumbdv(serial, None)?.into_decoder())
             }
             #[cfg(not(feature = "thumbdv"))]
             anyhow::bail!("thumbdv not compiled; rebuild with --features thumbdv")
@@ -211,12 +211,12 @@ fn open_decoder(
             let addr: SocketAddr = ambeserver
                 .parse()
                 .with_context(|| format!("parse --ambeserver {ambeserver}"))?;
-            Ok(ambe::open_ambeserver(addr)?)
+            Ok(ambe::open_ambeserver(addr)?.into_decoder())
         }
         DecoderBackend::Dynarmic => {
             #[cfg(feature = "dynarmic")]
             {
-                Ok(ambe::open_dynarmic())
+                Ok(ambe::open_dynarmic().into_decoder())
             }
             #[cfg(not(feature = "dynarmic"))]
             anyhow::bail!("dynarmic not compiled; rebuild with --features dynarmic")
@@ -240,21 +240,27 @@ fn open_decoder(
 // ---------------------------------------------------------------------------
 // Encode / decode
 
-fn encode_all(vocoder: &mut dyn ambe::Vocoder, samples: &[i16]) -> Result<Vec<AmbeFrame>> {
+/// Encode every whole frame, then flush the encoder's lookahead tail.
+fn encode_all(encoder: &mut dyn ambe::Encoder, samples: &[i16]) -> Result<Vec<AmbeFrame>> {
     let frames = samples.len() / PCM_SAMPLES;
     let mut out = Vec::with_capacity(frames);
     for i in 0..frames {
         let mut pcm = [0i16; PCM_SAMPLES];
         pcm.copy_from_slice(&samples[i * PCM_SAMPLES..(i + 1) * PCM_SAMPLES]);
-        out.push(vocoder.encode(&pcm).context("encode frame")?);
+        out.push(encoder.encode(&pcm).context("encode frame")?);
     }
+    out.extend(encoder.flush().context("flush encoder")?);
     Ok(out)
 }
 
-fn decode_all(vocoder: &mut dyn ambe::Vocoder, frames: &[AmbeFrame]) -> Result<Vec<i16>> {
+/// Decode every frame, then flush the decoder's lookahead tail.
+fn decode_all(decoder: &mut dyn ambe::Decoder, frames: &[AmbeFrame]) -> Result<Vec<i16>> {
     let mut out = Vec::with_capacity(frames.len() * PCM_SAMPLES);
     for frame in frames {
-        out.extend_from_slice(&vocoder.decode(Some(frame)).context("decode frame")?);
+        out.extend_from_slice(&decoder.decode(Some(frame)).context("decode frame")?);
+    }
+    for pcm in decoder.flush().context("flush decoder")? {
+        out.extend_from_slice(&pcm);
     }
     Ok(out)
 }

@@ -1,9 +1,9 @@
-use ambe::NeuralEncoder;
+use ambe::NeuralVqEncoder;
 use dmr_types::PCM_SAMPLES;
 
 fn main() {
     let model = std::env::args().nth(1).expect("model path");
-    let mut enc = NeuralEncoder::open(std::path::Path::new(&model)).expect("open");
+    let mut enc = NeuralVqEncoder::open(std::path::Path::new(&model)).expect("open");
     let zero = [0i16; PCM_SAMPLES];
     let mut dumped = false;
     for i in 0..15 {

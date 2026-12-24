@@ -24,6 +24,6 @@ fn ambeserver_matches_golden() {
         .expect("ambeserver_golden.bin missing; generate via `gen_golden ambeserver`");
 
     let mut vocoder = ambe::open_ambeserver(addr).expect("connect ambeserver");
-    let actual = decode_test_frames(vocoder.as_mut());
+    let actual = decode_test_frames(vocoder.decoder());
     assert_eq!(actual, golden);
 }

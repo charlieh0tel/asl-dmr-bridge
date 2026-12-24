@@ -11,11 +11,9 @@
 //!
 //! Two factory methods cover the two consumer shapes:
 //! - `open_vocoder()` for tools doing routine PCM <-> AMBE+2 transcode
-//!   (returns `Box<dyn Vocoder>`; supports ambeserver / thumbdv /
-//!   mbelib).
+//!   (returns a `Codec`; supports ambeserver / thumbdv).
 //! - `open_chip_client()` for tools that need rate / gain control
-//!   (returns `Box<dyn ChipClient>`; mbelib is rejected since it has
-//!   no encode path).
+//!   (returns `Box<dyn ChipClient>`).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -23,7 +21,7 @@ use std::path::PathBuf;
 use clap::Args;
 use clap::ValueEnum;
 
-use crate::Vocoder;
+use crate::Codec;
 use crate::VocoderError;
 use crate::ambeserver::AmbeServerClient;
 use crate::chip::ChipClient;
@@ -102,7 +100,7 @@ impl ChipBackendArgs {
             .map_err(|e| VocoderError::Init(format!("parse --ambeserver {}: {e}", self.ambeserver)))
     }
 
-    pub fn open_vocoder(&self) -> Result<Box<dyn Vocoder>, VocoderError> {
+    pub fn open_vocoder(&self) -> Result<Codec, VocoderError> {
         let mut vocoder = match self.backend {
             Backend::Ambeserver => crate::open_ambeserver(self.parse_ambeserver()?)?,
             Backend::ThumbDV => {

@@ -2,9 +2,10 @@
 //! ONNX model whose 9 categorical heads (`b0_logits`..`b8_logits`)
 //! argmax to VQ indices; the harness scatters them into mbelib
 //! `ambe_d[]` order, permutes to chip order, and channel-encodes
-//! via `crate::voice_channel`.  Decode delegates to the inner
-//! dynarmic `DynarmicVocoder` (the `neural` Cargo feature implies
-//! `dynarmic`).
+//! via `crate::voice_channel`.
+//!
+//! Also hosts the ONNX split frame+step neural decoder and the
+//! context window it shares with `crate::gru::NativeGruDecoder`.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -18,14 +19,18 @@ use tract_onnx::pb;
 use tract_onnx::prelude::Framework;
 use tract_onnx::prelude::InferenceModelExt;
 use tract_onnx::prelude::IntoTensor;
+use tract_onnx::prelude::Tensor;
 use tract_onnx::prelude::TypedModel;
 use tract_onnx::prelude::TypedRunnableModel;
 use tract_onnx::prelude::tract_ndarray;
 use tract_onnx::prelude::tvec;
 
-use crate::Vocoder;
+use crate::Decoder;
+use crate::DecoderTimingUs;
+use crate::Encoder;
+use crate::SILENCE_FRAME;
 use crate::VocoderError;
-use crate::dynarmic::DynarmicVocoder;
+use crate::VqRow;
 use crate::gru::B0_SPECIAL_MIN;
 use crate::gru::COND_DIM;
 use crate::gru::read_meta;
@@ -119,7 +124,7 @@ pub(crate) struct NeuralMeta {
     pub(crate) harness_lookback_samples: usize,
 }
 
-pub(crate) struct NeuralVocoder {
+pub(crate) struct NeuralEncoder {
     plan: TypedRunnableModel<TypedModel>,
     meta: NeuralMeta,
     /// Buffer cap = warm-up threshold.  Once `samples` first
@@ -133,27 +138,18 @@ pub(crate) struct NeuralVocoder {
     /// ownership of the tensor allocation, so the clone is unavoidable
     /// in safe Rust).
     input_scratch: Box<[f32]>,
-    decoder: Box<dyn crate::Vocoder>,
     /// Pre-encode gain applied to PCM before it lands in `samples`.
-    /// Output gain is the inner decoder's responsibility.
     in_db: dsp::dB,
     /// True when the loaded model requires a `prev_indices [1,9] int64`
     /// second input (temporal prior conditioning, aug-63+).
     requires_prev_indices: bool,
     /// Previous frame's VQ argmax, fed back as the prior.  Reset to zeros
     /// on stream discontinuity.  Unused when `requires_prev_indices` is false.
-    prev_indices: [i64; 9],
+    prev_indices: VqRow,
 }
 
-impl NeuralVocoder {
+impl NeuralEncoder {
     pub(crate) fn open(model_path: &Path) -> Result<Self, VocoderError> {
-        Self::open_with_decoder(model_path, Box::new(DynarmicVocoder::new()))
-    }
-
-    pub(crate) fn open_with_decoder(
-        model_path: &Path,
-        decoder: Box<dyn crate::Vocoder>,
-    ) -> Result<Self, VocoderError> {
         let onnx = tract_onnx::onnx();
         let proto = onnx
             .proto_model_for_path(model_path)
@@ -198,25 +194,22 @@ impl NeuralVocoder {
         );
 
         let pcm_input_samples = meta.pcm_input_samples;
-        let mut vocoder = Self {
+        Ok(Self {
             plan,
             meta,
             buffer_cap,
             samples: VecDeque::with_capacity(buffer_cap),
             input_scratch: vec![0.0f32; pcm_input_samples].into_boxed_slice(),
-            decoder,
             in_db: dsp::dB::UNITY,
             requires_prev_indices,
-            prev_indices: [0i64; 9],
-        };
-        vocoder.warm_cache();
-        Ok(vocoder)
+            prev_indices: VqRow::default(),
+        })
     }
 
     /// Run inference on the current buffer slice and argmax each of
     /// the 9 logit heads.  Output order matches FIELDS_DMR_3600X2450
     /// (validated at load).
-    fn run_inference(&mut self) -> Result<[u16; 9], VocoderError> {
+    fn run_inference(&mut self) -> Result<VqRow, VocoderError> {
         debug!("run_inference");
         let n = self.meta.pcm_input_samples;
         for (dst, &src) in self.input_scratch.iter_mut().zip(self.samples.iter()) {
@@ -227,10 +220,10 @@ impl NeuralVocoder {
             .expect("input_scratch length matches pcm_input_samples by construction")
             .into_tensor();
         let outputs = if self.requires_prev_indices {
-            let prior_tensor =
-                tract_ndarray::Array2::from_shape_vec((1, 9), self.prev_indices.to_vec())
-                    .expect("prev_indices has 9 elements by construction")
-                    .into_tensor();
+            let prior: Vec<i64> = self.prev_indices.iter().map(|&v| i64::from(v)).collect();
+            let prior_tensor = tract_ndarray::Array2::from_shape_vec((1, prior.len()), prior)
+                .expect("prior is one row by construction")
+                .into_tensor();
             self.plan
                 .run(tvec!(pcm_tensor.into(), prior_tensor.into()))
                 .map_err(|e| VocoderError::Encode(format!("inference: {e}")))?
@@ -240,7 +233,7 @@ impl NeuralVocoder {
                 .map_err(|e| VocoderError::Encode(format!("inference: {e}")))?
         };
 
-        let mut vq = [0u16; 9];
+        let mut vq = VqRow::default();
         for (field_idx, field) in FIELDS_DMR_3600X2450.iter().enumerate() {
             let logits = outputs[field_idx]
                 .as_slice::<f32>()
@@ -264,9 +257,7 @@ impl NeuralVocoder {
             vq[field_idx] = best_idx;
         }
         if self.requires_prev_indices {
-            for (j, &v) in vq.iter().enumerate() {
-                self.prev_indices[j] = i64::from(v);
-            }
+            self.prev_indices = vq;
         }
         Ok(vq)
     }
@@ -300,7 +291,7 @@ impl NeuralVocoder {
     /// Streaming-encoder wrapper that returns the per-frame VQ
     /// indices instead of channel-coded bytes.  `Ok(None)` until the
     /// warm-up window is filled, then `Ok(Some(vq))` per frame.
-    pub(crate) fn encode_vq(&mut self, pcm: &PcmFrame) -> Result<Option<[u16; 9]>, VocoderError> {
+    pub(crate) fn encode_vq(&mut self, pcm: &PcmFrame) -> Result<Option<VqRow>, VocoderError> {
         self.samples.extend(pcm.iter().copied());
         while self.samples.len() > self.buffer_cap {
             self.samples.pop_front();
@@ -312,7 +303,7 @@ impl NeuralVocoder {
     }
 }
 
-impl Vocoder for NeuralVocoder {
+impl Encoder for NeuralEncoder {
     fn encode(&mut self, pcm: &PcmFrame) -> Result<AmbeFrame, VocoderError> {
         let mut scaled = *pcm;
         self.in_db.apply(&mut scaled);
@@ -326,16 +317,15 @@ impl Vocoder for NeuralVocoder {
         self.encode_real_frame()
     }
 
-    fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
-        self.decoder.decode(ambe)
-    }
-
-    fn warm_cache(&mut self) {
-        self.decoder.warm_cache();
+    /// Output lags input by `context_lookahead` frames; push that
+    /// many silence frames through to emit the tail.
+    fn flush(&mut self) -> Result<Vec<AmbeFrame>, VocoderError> {
+        (0..self.meta.context_lookahead)
+            .map(|_| self.encode(&SILENCE_PCM))
+            .collect()
     }
 
     fn reset(&mut self) {
-        self.decoder.reset();
         // Pre-fill with silence instead of clearing so the first encode()
         // call produces real AMBE immediately.  An empty buffer causes 7
         // frames (~140 ms) of silence-sentinel output; when the downstream
@@ -345,29 +335,94 @@ impl Vocoder for NeuralVocoder {
         self.samples.clear();
         self.samples
             .extend(std::iter::repeat_n(0i16, self.buffer_cap));
-        self.prev_indices = [0i64; 9];
+        self.prev_indices = VqRow::default();
     }
 
-    fn set_gain(&mut self, in_db: dsp::dB, out_db: dsp::dB) -> Result<(), VocoderError> {
+    fn set_gain(&mut self, in_db: dsp::dB) -> Result<(), VocoderError> {
         self.in_db = in_db;
-        self.decoder.set_gain(dsp::dB::UNITY, out_db)
+        Ok(())
     }
 }
 
+pub(crate) const SILENCE_PCM: PcmFrame = [0i16; PCM_SAMPLES];
+
 /// Convert one channel-coded AMBE frame to the 9 VQ field indices the
 /// decoder model expects.  Inverts `encode_real_frame`'s scatter step.
-pub(crate) fn frame_to_vq(frame: &AmbeFrame) -> [i64; 9] {
+pub(crate) fn frame_to_vq(frame: &AmbeFrame) -> VqRow {
     let mbelib = crate::voice_channel::to_source_bits(frame);
     let ambe_d = crate::voice_channel::unpack_msb_first(&mbelib);
-    let mut vq = [0i64; 9];
+    let mut vq = VqRow::default();
     for (j, field) in FIELDS_DMR_3600X2450.iter().enumerate() {
-        let mut v: i64 = 0;
+        let mut v: u16 = 0;
         for (i, &pos) in field.ambe_d.iter().enumerate() {
-            v |= i64::from(ambe_d[pos as usize]) << (field.bits - 1 - i as u8);
+            v |= u16::from(ambe_d[pos as usize]) << (field.bits - 1 - i as u8);
         }
         vq[j] = v;
     }
     vq
+}
+
+/// Frames of left and of right context around the decoder's target.
+const CONTEXT_SIDE: usize = 2;
+
+/// Decoder model input: 2 past rows, the target, 2 future rows.
+pub(crate) type Window = [VqRow; 2 * CONTEXT_SIDE + 1];
+
+/// Sliding 5-frame symmetric context window shared by the neural
+/// decoders.  Targets lag input by `CONTEXT_SIDE` frames; the left
+/// edge of a stream replicates the target.
+#[derive(Default)]
+pub(crate) struct ContextWindow {
+    /// Received rows not yet decoded; the front is the next target.
+    pending: VecDeque<VqRow>,
+    /// Up to `CONTEXT_SIDE` most recently decoded rows, oldest first.
+    history: VecDeque<VqRow>,
+}
+
+impl ContextWindow {
+    /// Queue `row`; return the next target's window once its
+    /// right context has arrived.
+    pub(crate) fn push(&mut self, row: VqRow) -> Option<Window> {
+        self.pending.push_back(row);
+        (self.pending.len() > CONTEXT_SIDE).then(|| self.advance())
+    }
+
+    /// End of stream: windows for every still-pending target, right
+    /// context padded with silence.  Leaves the window empty.
+    pub(crate) fn drain(&mut self) -> Vec<Window> {
+        let targets = self.pending.len();
+        let silence = frame_to_vq(&SILENCE_FRAME);
+        self.pending
+            .extend(std::iter::repeat_n(silence, CONTEXT_SIDE));
+        let windows = (0..targets).map(|_| self.advance()).collect();
+        self.clear();
+        windows
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pending.clear();
+        self.history.clear();
+    }
+
+    fn advance(&mut self) -> Window {
+        let target = self.pending.pop_front().expect("caller checked pending");
+        let past_m2 = self.history.front().copied().unwrap_or(target);
+        let past_m1 = self.history.back().copied().unwrap_or(target);
+        let window = [past_m2, past_m1, target, self.pending[0], self.pending[1]];
+        self.history.push_back(target);
+        if self.history.len() > CONTEXT_SIDE {
+            self.history.pop_front();
+        }
+        window
+    }
+}
+
+/// `window` as the frame model's `bits_window [1, 5, 9] int64` input.
+pub(crate) fn window_tensor(window: &Window) -> Tensor {
+    tract_ndarray::Array3::from_shape_fn((1, window.len(), window[0].len()), |(_, i, j)| {
+        i64::from(window[i][j])
+    })
+    .into_tensor()
 }
 
 /// Run the step model once with silence inputs and return the number of
@@ -409,13 +464,11 @@ fn parse_decoder_meta(proto: &pb::ModelProto) -> Result<i64, VocoderError> {
     parse_kv(&props, "nambe.mu_silence")
 }
 
-/// Neural (ONNX) decoder using split frame+step models.  Implements
-/// `Vocoder::decode`; `encode` returns `Unsupported`.
+/// Neural (ONNX) decoder using split frame+step models.
 ///
-/// Uses a 5-frame symmetric context window with 2-frame lookahead: the
-/// first 2 `decode` calls return silence while the lookahead buffer fills.
-/// The up-to-2 buffered frames remaining at `reset` are discarded.
-pub(crate) struct NeuralDecoderVocoder {
+/// Uses a `ContextWindow` with 2-frame lookahead: the first 2 `decode`
+/// calls return silence while it fills; `flush` drains the rest.
+pub(crate) struct NeuralDecoder {
     /// Frame conditioning model.
     /// v6: inputs bits_window [1,5,9] int64; output cond [1,128] float32.
     /// v8+: also requires voiced_flag [1] int64 as a second input.
@@ -433,10 +486,7 @@ pub(crate) struct NeuralDecoderVocoder {
     step_ns: u64,
     /// Number of frames that have been timed.
     frames_timed: u64,
-    /// Incoming frames waiting for 2-frame lookahead (fires when len >= 3).
-    pending: VecDeque<[i64; 9]>,
-    /// Last 2 decoded frames for left-edge context, oldest first.
-    history: VecDeque<[i64; 9]>,
+    window: ContextWindow,
     prev_mu: i64,
     /// GRU hidden state [1, 1, H]; H read from meta.json at load time.
     h: tract_ndarray::Array3<f32>,
@@ -451,7 +501,7 @@ pub(crate) struct NeuralDecoderVocoder {
     rng: crate::gru::Rng,
 }
 
-impl NeuralDecoderVocoder {
+impl NeuralDecoder {
     pub(crate) fn open(
         frame_model_path: &Path,
         step_model_path: &Path,
@@ -531,8 +581,7 @@ impl NeuralDecoderVocoder {
             frame_ns: 0,
             step_ns: 0,
             frames_timed: 0,
-            pending: VecDeque::new(),
-            history: VecDeque::new(),
+            window: ContextWindow::default(),
             prev_mu: mu_silence,
             h: tract_ndarray::Array3::zeros((1, 1, hidden)),
             mu_silence,
@@ -544,7 +593,7 @@ impl NeuralDecoderVocoder {
         })
     }
 
-    fn run_frame(&mut self, window: &[[i64; 9]; 5]) -> Result<PcmFrame, VocoderError> {
+    fn run_frame(&mut self, window: &Window) -> Result<PcmFrame, VocoderError> {
         // Special frames (b0 >= 120): erasure, silence, tone.  Bypass the step
         // model and return silence; h is preserved so the model recovers on speech.
         if window[2][0] >= B0_SPECIAL_MIN {
@@ -553,9 +602,7 @@ impl NeuralDecoderVocoder {
         }
 
         // Run frame model once to get conditioning vector.
-        let bits_tensor =
-            tract_ndarray::Array3::from_shape_fn((1usize, 5, 9), |(_, i, j)| window[i][j])
-                .into_tensor();
+        let bits_tensor = window_tensor(window);
         let t_frame = Instant::now();
         let frame_out = if self.requires_voiced_flag {
             let voiced: i64 = if window[2][0] < B0_SPECIAL_MIN { 1 } else { 0 };
@@ -622,62 +669,43 @@ impl NeuralDecoderVocoder {
         self.out_db.apply(&mut out);
         Ok(out)
     }
-
-    /// Average frame model and step model cost per decoded frame (µs each),
-    /// plus the number of timed frames and the step stride.
-    pub(crate) fn timing_us(&self) -> (u64, u64, u64, usize) {
-        let f = self.frames_timed.max(1);
-        (
-            self.frame_ns / f / 1000,
-            self.step_ns / f / 1000,
-            self.frames_timed,
-            self.step_stride,
-        )
-    }
 }
 
-impl Vocoder for NeuralDecoderVocoder {
-    fn encode(&mut self, _pcm: &PcmFrame) -> Result<AmbeFrame, VocoderError> {
-        Err(VocoderError::Unsupported(
-            "NeuralDecoderVocoder does not support encode",
-        ))
+impl Decoder for NeuralDecoder {
+    fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
+        match self
+            .window
+            .push(frame_to_vq(ambe.unwrap_or(&SILENCE_FRAME)))
+        {
+            Some(window) => self.run_frame(&window),
+            None => Ok(SILENCE_PCM),
+        }
     }
 
-    fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
-        let vq = match ambe {
-            Some(frame) => frame_to_vq(frame),
-            None => frame_to_vq(&crate::SILENCE_FRAME),
-        };
-        self.pending.push_back(vq);
-        if self.pending.len() < 3 {
-            return Ok([0i16; PCM_SAMPLES]);
-        }
-        let target = self.pending[0];
-        // Edge-replicate left context for the first 2 decoded frames.
-        let past_m2 = self.history.front().copied().unwrap_or(target);
-        let past_m1 = self.history.back().copied().unwrap_or(target);
-        let future_1 = self.pending[1];
-        let future_2 = self.pending[2];
-        let window = [past_m2, past_m1, target, future_1, future_2];
-        let pcm = self.run_frame(&window)?;
-        self.history
-            .push_back(self.pending.pop_front().expect("pending non-empty"));
-        if self.history.len() > 2 {
-            self.history.pop_front();
-        }
-        Ok(pcm)
+    fn flush(&mut self) -> Result<Vec<PcmFrame>, VocoderError> {
+        let windows = self.window.drain();
+        windows.iter().map(|w| self.run_frame(w)).collect()
     }
 
     fn reset(&mut self) {
-        self.pending.clear();
-        self.history.clear();
+        self.window.clear();
         self.prev_mu = self.mu_silence;
         self.h.fill(0.0);
     }
 
-    fn set_gain(&mut self, _in_db: dsp::dB, out_db: dsp::dB) -> Result<(), VocoderError> {
+    fn set_gain(&mut self, out_db: dsp::dB) -> Result<(), VocoderError> {
         self.out_db = out_db;
         Ok(())
+    }
+
+    fn timing(&self) -> Option<DecoderTimingUs> {
+        let f = self.frames_timed.max(1);
+        Some(DecoderTimingUs {
+            frames: self.frames_timed,
+            frame_model_us: self.frame_ns / f / 1000,
+            step_model_us: self.step_ns / f / 1000,
+            step_stride: self.step_stride,
+        })
     }
 }
 
@@ -860,8 +888,8 @@ mod tests {
         // The decoder must honor b0=124 and emit ~zero PCM from a
         // freshly-reset state.  If this fails, the warm-up bytes
         // will produce noise on the wire.
-        let mut decoder = DynarmicVocoder::new();
-        decoder.reset();
+        let mut decoder = crate::dynarmic::DynarmicVocoder::new();
+        Decoder::reset(&mut decoder);
         let pcm = decoder.decode(Some(&crate::SILENCE_FRAME)).unwrap();
         let mean_sq: f64 =
             pcm.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / pcm.len() as f64;
@@ -906,6 +934,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn context_window_drain_pads_with_silence() {
+        let row = |v: u16| [v; 9];
+        let silence = frame_to_vq(&SILENCE_FRAME);
+        let mut w = ContextWindow::default();
+        assert!(w.push(row(1)).is_none());
+        assert!(w.push(row(2)).is_none());
+        assert_eq!(
+            w.push(row(3)),
+            Some([row(1), row(1), row(1), row(2), row(3)])
+        );
+        assert_eq!(
+            w.drain(),
+            vec![
+                [row(1), row(1), row(2), row(3), silence],
+                [row(1), row(2), row(3), silence, silence],
+            ]
+        );
+        assert!(w.drain().is_empty());
+        assert!(w.push(row(4)).is_none(), "drain must empty the window");
+    }
+
+    #[test]
+    fn encoder_flush_emits_lookahead_frames() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let model_path = manifest.join("tests/fixtures/aug50/model.onnx");
+        if !model_path.exists() {
+            eprintln!("encoder_flush_emits_lookahead_frames: fixture missing; skipping");
+            return;
+        }
+        let mut encoder = NeuralEncoder::open(&model_path).expect("open neural");
+        Encoder::reset(&mut encoder);
+        encoder.encode(&SILENCE_PCM).expect("encode");
+        let tail = encoder.flush().expect("flush");
+        assert_eq!(tail.len(), encoder.meta.context_lookahead);
+    }
+
     /// After `reset()`, the first `encode_vq` call must return `Some(vq)`
     /// immediately (no warm-up delay) and the VQ must match direct inference
     /// on the expected silence-prefilled buffer state.
@@ -936,7 +1001,7 @@ mod tests {
         let mut frame = [0i16; PCM_SAMPLES];
         frame.copy_from_slice(&pcm[..PCM_SAMPLES]);
 
-        let mut vocoder = NeuralVocoder::open(&model_path).expect("open neural");
+        let mut vocoder = NeuralEncoder::open(&model_path).expect("open neural");
 
         // Fresh vocoder: first frame is in warm-up.
         assert_eq!(
@@ -946,7 +1011,7 @@ mod tests {
         );
 
         // After reset: buffer is pre-filled; first frame produces a VQ.
-        vocoder.reset();
+        Encoder::reset(&mut vocoder);
         let post_reset_vq = vocoder
             .encode_vq(&frame)
             .expect("encode_vq post-reset")
@@ -955,7 +1020,7 @@ mod tests {
         // Verify VQ matches direct inference on the expected buffer state.
         // reset() leaves [0 × buffer_cap]; one encode_vq trims the oldest
         // PCM_SAMPLES from the front: [0 × (buffer_cap - PCM_SAMPLES), frame].
-        let mut reference = NeuralVocoder::open(&model_path).expect("open reference");
+        let mut reference = NeuralEncoder::open(&model_path).expect("open reference");
         let buffer_cap = reference.buffer_cap;
         reference.samples.clear();
         reference
@@ -1004,8 +1069,8 @@ mod tests {
         assert_eq!(pcm.len() % PCM_SAMPLES, 0);
         let total_frames = pcm.len() / PCM_SAMPLES;
 
-        let mut streaming = NeuralVocoder::open(&model_path).expect("open neural (streaming)");
-        let mut streaming_vqs: Vec<(usize, [u16; 9])> = Vec::new();
+        let mut streaming = NeuralEncoder::open(&model_path).expect("open neural (streaming)");
+        let mut streaming_vqs: Vec<(usize, VqRow)> = Vec::new();
         for k in 0..total_frames {
             let mut frame = [0i16; PCM_SAMPLES];
             frame.copy_from_slice(&pcm[k * PCM_SAMPLES..(k + 1) * PCM_SAMPLES]);
@@ -1021,7 +1086,7 @@ mod tests {
             "no post-warm-up frames produced; fixture too short?"
         );
 
-        let mut reference = NeuralVocoder::open(&model_path).expect("open neural (reference)");
+        let mut reference = NeuralEncoder::open(&model_path).expect("open neural (reference)");
         let buffer_cap = reference.buffer_cap;
         let pcm_input_samples = reference.meta.pcm_input_samples;
         for (k, expected_vq) in &streaming_vqs {

@@ -48,133 +48,252 @@ pub enum VocoderError {
     Parse(#[from] dv3000_wire::ParseError),
     #[error("device init failed: {0}")]
     Init(String),
-    /// Operation is not supported by this backend.  mbelib returns
-    /// this for `encode`, since the software vocoder is decode-only.
-    #[error("operation unsupported by this backend: {0}")]
-    Unsupported(&'static str),
+    /// The caller's shutdown token fired; the operation was skipped
+    /// or its result discarded.
+    #[error("cancelled")]
+    Cancelled,
 }
 
-/// Vocoder backend trait for PCM <-> AMBE+2 transcoding.
-pub trait Vocoder: Send {
+/// PCM -> AMBE+2 half of a codec.
+pub trait Encoder: Send {
     fn encode(&mut self, pcm: &PcmFrame) -> Result<AmbeFrame, VocoderError>;
 
-    /// Decode one AMBE frame to PCM.  `Some(&ambe)` is a real
-    /// received frame; `None` is a known-missing slot in the stream
-    /// (packet drop / erasure).  The current backends (chip + the
-    /// dynarmic-emulated MD380 firmware) handle erasure by feeding
-    /// the channel-coded frame-repeat sentinel into the codec, so
-    /// the predictor emits its prior synthesized frame again;
-    /// consecutive `None`s repeat that frame.  Per-stream decoder
-    /// state advances either way so the next real frame isn't
-    /// decoded against stale history.
-    fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError>;
+    /// End of stream: return the AMBE frames still held in encoder
+    /// lookahead, in order.  Backends that emit one frame per
+    /// `encode` with no internal delay return nothing (the default).
+    /// Call before `reset`; `reset` discards what `flush` would
+    /// have returned.
+    fn flush(&mut self) -> Result<Vec<AmbeFrame>, VocoderError> {
+        Ok(Vec::new())
+    }
 
-    /// Reset transient per-stream state -- decoder predictor /
-    /// smoother history, encoder lookahead buffers -- so a new
-    /// stream does not inherit prior history.  Construction-time
-    /// calibration (chip RATEP / gain, model weights) is preserved.
+    /// Reset transient per-stream state (lookahead buffers, priors)
+    /// so a new stream does not inherit prior history.  Construction-
+    /// time calibration (chip RATEP / gain, model weights) is
+    /// preserved.
     ///
-    /// Called at every PTT-up boundary on both TX and RX paths, so
-    /// impls must be non-blocking (no I/O, no chip round-trips).
-    /// Output is only required to be logically reset, not bit-equal
-    /// to a freshly-constructed instance.  A no-op is valid when
-    /// the backend exposes no per-stream state.
+    /// Called at every PTT-up boundary, so impls must be non-blocking
+    /// (no I/O, no chip round-trips).  Output is only required to be
+    /// logically reset, not bit-equal to a freshly-constructed
+    /// instance.  A no-op is valid when the backend exposes no
+    /// per-stream state.
     fn reset(&mut self) {}
 
     /// Pre-warm CPU caches (and any JIT) so the first real frame does
     /// not pay the cold-start penalty.  Called once at startup and on
-    /// RX call start.  Default is a no-op for backends that are not
-    /// cache-sensitive (chip, AMBEserver).
+    /// RX call start.
     fn warm_cache(&mut self) {}
 
-    /// Set static input/output gain.  Last call wins; `dB::UNITY`
-    /// is a no-op.
-    fn set_gain(&mut self, in_db: dsp::dB, out_db: dsp::dB) -> Result<(), VocoderError>;
+    /// Set static input gain.  Last call wins; `dB::UNITY` is a no-op.
+    fn set_gain(&mut self, in_db: dsp::dB) -> Result<(), VocoderError>;
 }
 
-/// Routes `encode` to one backend and `decode` to another.
-struct SplitVocoder {
-    encoder: Box<dyn Vocoder>,
-    decoder: Box<dyn Vocoder>,
+/// AMBE+2 -> PCM half of a codec.
+pub trait Decoder: Send {
+    /// Decode one AMBE frame to PCM.  `Some(&ambe)` is a real
+    /// received frame; `None` is a known-missing slot in the stream
+    /// (packet drop / erasure).  The chip and dynarmic backends
+    /// handle erasure by feeding the channel-coded frame-repeat
+    /// sentinel into the codec, so the predictor emits its prior
+    /// synthesized frame again; consecutive `None`s repeat that
+    /// frame.  Per-stream decoder state advances either way so the
+    /// next real frame isn't decoded against stale history.
+    ///
+    /// Backends with lookahead return silence for the first frames
+    /// of a stream and thereafter lag the input; `flush` drains the
+    /// lag at end of stream.
+    fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError>;
+
+    /// End of stream: return the PCM for frames still held in
+    /// decoder lookahead, in order.  Default: nothing.  Call before
+    /// `reset`; `reset` discards what `flush` would have returned.
+    fn flush(&mut self) -> Result<Vec<PcmFrame>, VocoderError> {
+        Ok(Vec::new())
+    }
+
+    /// Reset transient per-stream state (predictor / smoother
+    /// history, lookahead).  Same contract as `Encoder::reset`.
+    fn reset(&mut self) {}
+
+    /// Same contract as `Encoder::warm_cache`.
+    fn warm_cache(&mut self) {}
+
+    /// Set static output gain.  Last call wins; `dB::UNITY` is a no-op.
+    fn set_gain(&mut self, out_db: dsp::dB) -> Result<(), VocoderError>;
+
+    /// Per-frame cost breakdown, for backends that measure it.
+    fn timing(&self) -> Option<DecoderTimingUs> {
+        None
+    }
 }
 
-impl Vocoder for SplitVocoder {
-    fn encode(&mut self, pcm: &PcmFrame) -> Result<AmbeFrame, VocoderError> {
-        self.encoder.encode(pcm)
-    }
-
-    fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
-        self.decoder.decode(ambe)
-    }
-
-    fn reset(&mut self) {
-        self.encoder.reset();
-        self.decoder.reset();
-    }
-
-    fn warm_cache(&mut self) {
-        self.encoder.warm_cache();
-        self.decoder.warm_cache();
-    }
-
-    fn set_gain(&mut self, in_db: dsp::dB, out_db: dsp::dB) -> Result<(), VocoderError> {
-        self.encoder.set_gain(in_db, dsp::dB::UNITY)?;
-        self.decoder.set_gain(dsp::dB::UNITY, out_db)
-    }
+/// Per-frame timing breakdown for the neural decoders.
+#[derive(Debug, Clone, Copy)]
+pub struct DecoderTimingUs {
+    /// Number of frames timed.
+    pub frames: u64,
+    /// Average frame model cost per frame (us).
+    pub frame_model_us: u64,
+    /// Average combined step cost per frame (us).
+    pub step_model_us: u64,
+    /// Samples produced per step call (1, 16, ...).
+    pub step_stride: usize,
 }
 
-/// Combine `encoder` (encode path) and `decoder` (decode path) into one backend.
-pub fn open_split_vocoder(
-    encoder: Box<dyn Vocoder>,
-    decoder: Box<dyn Vocoder>,
-) -> Box<dyn Vocoder> {
-    Box::new(SplitVocoder { encoder, decoder })
+/// One encoder plus one decoder: what the bridge, ambeserver and the
+/// tools hold.
+///
+/// Callers own this concrete struct (not a `dyn` trait object) and
+/// reach each half via `encoder()` / `decoder()`.  Every method takes
+/// `&mut self`, so a single owner -- a task or a dedicated thread --
+/// drives both directions without locking.  Backends that only do one
+/// direction implement only that trait; backends whose single device
+/// or session serves both implement both and are held as one object
+/// (`Codec::joint`).
+pub struct Codec(Halves);
+
+/// Storage behind `Codec`.
+enum Halves {
+    /// One backend serves both directions (chip, AMBEserver session,
+    /// emulated firmware): its device / connection can't be split.
+    Joint(Box<dyn Duplex>),
+    /// Independent backends per direction.
+    Split {
+        encoder: Box<dyn Encoder>,
+        decoder: Box<dyn Decoder>,
+    },
+}
+
+/// `Encoder + Decoder` as one object type, so `Halves::Joint` can
+/// upcast to either half.
+trait Duplex: Encoder + Decoder {}
+
+impl<T: Encoder + Decoder> Duplex for T {}
+
+impl Codec {
+    /// One backend for both directions.
+    pub fn joint(backend: impl Encoder + Decoder + 'static) -> Self {
+        Self(Halves::Joint(Box::new(backend)))
+    }
+
+    /// Separate backends per direction.
+    #[must_use]
+    pub fn split(encoder: Box<dyn Encoder>, decoder: Box<dyn Decoder>) -> Self {
+        Self(Halves::Split { encoder, decoder })
+    }
+
+    pub fn encoder(&mut self) -> &mut dyn Encoder {
+        match &mut self.0 {
+            Halves::Joint(backend) => backend.as_mut(),
+            Halves::Split { encoder, .. } => encoder.as_mut(),
+        }
+    }
+
+    pub fn decoder(&mut self) -> &mut dyn Decoder {
+        match &mut self.0 {
+            Halves::Joint(backend) => backend.as_mut(),
+            Halves::Split { decoder, .. } => decoder.as_mut(),
+        }
+    }
+
+    /// Keep only the encode half (e.g. to pair it with a different
+    /// decoder via `Codec::split`).
+    #[must_use]
+    pub fn into_encoder(self) -> Box<dyn Encoder> {
+        match self.0 {
+            Halves::Joint(backend) => backend,
+            Halves::Split { encoder, .. } => encoder,
+        }
+    }
+
+    /// Keep only the decode half.
+    #[must_use]
+    pub fn into_decoder(self) -> Box<dyn Decoder> {
+        match self.0 {
+            Halves::Joint(backend) => backend,
+            Halves::Split { decoder, .. } => decoder,
+        }
+    }
+
+    pub fn encode(&mut self, pcm: &PcmFrame) -> Result<AmbeFrame, VocoderError> {
+        self.encoder().encode(pcm)
+    }
+
+    pub fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
+        self.decoder().decode(ambe)
+    }
+
+    /// Reset both halves; see `Encoder::reset`.
+    pub fn reset(&mut self) {
+        self.encoder().reset();
+        self.decoder().reset();
+    }
+
+    /// Warm both halves; see `Encoder::warm_cache`.
+    pub fn warm_cache(&mut self) {
+        self.encoder().warm_cache();
+        self.decoder().warm_cache();
+    }
+
+    /// Set encoder input and decoder output gain.
+    pub fn set_gain(&mut self, in_db: dsp::dB, out_db: dsp::dB) -> Result<(), VocoderError> {
+        self.encoder().set_gain(in_db)?;
+        self.decoder().set_gain(out_db)
+    }
 }
 
 // Factory functions are the only way to construct a backend.  The
 // concrete backend types stay `pub(crate)` so the crate's public
-// surface is just the trait + factories + supporting types -- no
-// re-exports of internal structs.
+// surface is just the traits + `Codec` + factories + supporting
+// types -- no re-exports of internal structs.
 
 /// Construct an AMBEserver UDP-proxy backend connected to `addr`.
-/// Use `Vocoder::set_gain` to apply non-default gain.
-pub fn open_ambeserver(addr: std::net::SocketAddr) -> Result<Box<dyn Vocoder>, VocoderError> {
-    Ok(Box::new(ambeserver::AmbeServer::connect(addr)?))
+/// Use `Codec::set_gain` to apply non-default gain.
+pub fn open_ambeserver(addr: std::net::SocketAddr) -> Result<Codec, VocoderError> {
+    Ok(Codec::joint(ambeserver::AmbeServer::connect(addr)?))
 }
 
 /// Construct a ThumbDV (DVSI AMBE-3000R over FTDI serial) backend.
-/// `baud` defaults to 460800 if `None`.  Use `Vocoder::set_gain` to
+/// `baud` defaults to 460800 if `None`.  Use `Codec::set_gain` to
 /// apply non-default gain.
 #[cfg(feature = "thumbdv")]
-pub fn open_thumbdv(port: &str, baud: Option<u32>) -> Result<Box<dyn Vocoder>, VocoderError> {
-    Ok(Box::new(thumbdv::ThumbDv::open(port, baud)?))
+pub fn open_thumbdv(port: &str, baud: Option<u32>) -> Result<Codec, VocoderError> {
+    Ok(Codec::joint(thumbdv::ThumbDv::open(port, baud)?))
 }
 
 /// Construct a dynarmic (software, JIT-emulated MD380 firmware)
 /// backend.
 #[cfg(feature = "dynarmic")]
-pub fn open_dynarmic() -> Box<dyn Vocoder> {
-    Box::new(dynarmic::DynarmicVocoder::new())
+#[must_use]
+pub fn open_dynarmic() -> Codec {
+    Codec::joint(dynarmic::DynarmicVocoder::new())
 }
 
-/// Construct a neural-vocoder backend from an ONNX model file.
-/// Encode is neural; decode delegates to dynarmic.
+/// Construct a neural encoder from an ONNX model file.
 #[cfg(feature = "neural")]
-pub fn open_neural(model_path: &std::path::Path) -> Result<Box<dyn Vocoder>, VocoderError> {
-    Ok(Box::new(neural::NeuralVocoder::open(model_path)?))
+pub fn open_neural_encoder(model_path: &std::path::Path) -> Result<Box<dyn Encoder>, VocoderError> {
+    Ok(Box::new(neural::NeuralEncoder::open(model_path)?))
 }
 
-/// Construct a neural decoder backend from split frame+step ONNX models.
+/// Neural encoder from an ONNX model file, dynarmic decoder.
+#[cfg(feature = "neural")]
+pub fn open_neural(model_path: &std::path::Path) -> Result<Codec, VocoderError> {
+    Ok(Codec::split(
+        open_neural_encoder(model_path)?,
+        open_dynarmic().into_decoder(),
+    ))
+}
+
+/// Construct a neural decoder from split frame+step ONNX models.
 /// `frame_model_path` produces the per-frame conditioning vector;
 /// `step_model_path` runs 160x per frame for sample synthesis.
-/// Decode is neural; encode returns `Unsupported`.
 #[cfg(feature = "neural")]
 pub fn open_neural_decoder(
     frame_model_path: &std::path::Path,
     step_model_path: &std::path::Path,
     sample_temperature: f32,
-) -> Result<Box<dyn Vocoder>, VocoderError> {
-    Ok(Box::new(neural::NeuralDecoderVocoder::open(
+) -> Result<Box<dyn Decoder>, VocoderError> {
+    Ok(Box::new(neural::NeuralDecoder::open(
         frame_model_path,
         step_model_path,
         sample_temperature,
@@ -184,13 +303,13 @@ pub fn open_neural_decoder(
 /// Construct a native-Rust GRU decoder.  The tract frame-conditioning
 /// model (`frame_model_path`) is loaded from ONNX; all 160-sample-per-
 /// frame GRU steps run in native Rust from binary weight files in
-/// `weights_dir`.  Decode only; encode returns `Unsupported`.
+/// `weights_dir`.
 #[cfg(feature = "neural")]
 pub fn open_native_gru_decoder(
     frame_model_path: &std::path::Path,
     weights_dir: &std::path::Path,
     sample_temperature: f32,
-) -> Result<Box<dyn Vocoder>, VocoderError> {
+) -> Result<Box<dyn Decoder>, VocoderError> {
     Ok(Box::new(gru::NativeGruDecoder::open(
         frame_model_path,
         weights_dir,
@@ -204,7 +323,7 @@ pub fn open_native_gru_decoder(
 pub fn open_neural_decoder_from_dir(
     dir: &std::path::Path,
     sample_temperature: f32,
-) -> Result<Box<dyn Vocoder>, VocoderError> {
+) -> Result<Box<dyn Decoder>, VocoderError> {
     open_neural_decoder(
         &dir.join("decoder_frame.onnx"),
         &dir.join("decoder_step.onnx"),
@@ -219,7 +338,7 @@ pub fn open_native_gru_decoder_from_dirs(
     model_dir: &std::path::Path,
     weights_dir: &std::path::Path,
     sample_temperature: f32,
-) -> Result<Box<dyn Vocoder>, VocoderError> {
+) -> Result<Box<dyn Decoder>, VocoderError> {
     open_native_gru_decoder(
         &model_dir.join("decoder_frame.onnx"),
         weights_dir,
@@ -227,149 +346,36 @@ pub fn open_native_gru_decoder_from_dirs(
     )
 }
 
-/// Like `open_neural`, but the caller supplies the decoder backend.
-/// Encode is always neural; decode goes to whatever `decoder` does.
+/// One AMBE+2 frame as its 9 VQ field indices, `b0..b8` in
+/// `FIELDS_DMR_3600X2450` order.  Shared by the neural encoder
+/// (argmax per logit head) and decoders (model input).
 #[cfg(feature = "neural")]
-pub fn open_neural_with_decoder(
-    model_path: &std::path::Path,
-    decoder: Box<dyn Vocoder>,
-) -> Result<Box<dyn Vocoder>, VocoderError> {
-    Ok(Box::new(neural::NeuralVocoder::open_with_decoder(
-        model_path, decoder,
-    )?))
-}
-
-/// Per-frame timing breakdown for the neural decoder.
-#[cfg(feature = "neural")]
-pub struct DecoderTimingUs {
-    /// Number of frames timed.
-    pub frames: u64,
-    /// Average frame model cost per frame (µs).
-    pub frame_model_us: u64,
-    /// Average combined step model cost per frame (µs).
-    pub step_model_us: u64,
-    /// Samples produced per step model call (1, 16, ...).
-    pub step_stride: usize,
-}
-
-/// Diagnostic wrapper around the neural decoder that exposes per-frame
-/// timing for the frame model and step model separately.
-#[cfg(feature = "neural")]
-pub struct NeuralDecoderBench(neural::NeuralDecoderVocoder);
-
-#[cfg(feature = "neural")]
-impl NeuralDecoderBench {
-    pub fn open(
-        frame_model_path: &std::path::Path,
-        step_model_path: &std::path::Path,
-        sample_temperature: f32,
-    ) -> Result<Self, VocoderError> {
-        Ok(Self(neural::NeuralDecoderVocoder::open(
-            frame_model_path,
-            step_model_path,
-            sample_temperature,
-        )?))
-    }
-
-    pub fn timing(&self) -> DecoderTimingUs {
-        let (frame_us, step_us, frames, stride) = self.0.timing_us();
-        DecoderTimingUs {
-            frames,
-            frame_model_us: frame_us,
-            step_model_us: step_us,
-            step_stride: stride,
-        }
-    }
-}
-
-#[cfg(feature = "neural")]
-impl Vocoder for NeuralDecoderBench {
-    fn encode(&mut self, pcm: &PcmFrame) -> Result<AmbeFrame, VocoderError> {
-        self.0.encode(pcm)
-    }
-    fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
-        self.0.decode(ambe)
-    }
-    fn reset(&mut self) {
-        self.0.reset();
-    }
-    fn set_gain(&mut self, in_db: dsp::dB, out_db: dsp::dB) -> Result<(), VocoderError> {
-        self.0.set_gain(in_db, out_db)
-    }
-}
-
-/// Diagnostic wrapper around the native GRU decoder that exposes per-frame
-/// timing for the frame model and GRU step kernel separately.
-#[cfg(feature = "neural")]
-pub struct NativeGruDecoderBench(gru::NativeGruDecoder);
-
-#[cfg(feature = "neural")]
-impl NativeGruDecoderBench {
-    pub fn open(
-        frame_model_path: &std::path::Path,
-        weights_dir: &std::path::Path,
-        sample_temperature: f32,
-    ) -> Result<Self, VocoderError> {
-        Ok(Self(gru::NativeGruDecoder::open(
-            frame_model_path,
-            weights_dir,
-            sample_temperature,
-        )?))
-    }
-
-    pub fn timing(&self) -> DecoderTimingUs {
-        let (frame_us, step_us, frames) = self.0.timing_us();
-        DecoderTimingUs {
-            frames,
-            frame_model_us: frame_us,
-            step_model_us: step_us,
-            step_stride: 1,
-        }
-    }
-}
-
-#[cfg(feature = "neural")]
-impl Vocoder for NativeGruDecoderBench {
-    fn encode(&mut self, pcm: &PcmFrame) -> Result<AmbeFrame, VocoderError> {
-        self.0.encode(pcm)
-    }
-    fn decode(&mut self, ambe: Option<&AmbeFrame>) -> Result<PcmFrame, VocoderError> {
-        self.0.decode(ambe)
-    }
-    fn reset(&mut self) {
-        self.0.reset();
-    }
-    fn set_gain(&mut self, in_db: dsp::dB, out_db: dsp::dB) -> Result<(), VocoderError> {
-        self.0.set_gain(in_db, out_db)
-    }
-}
+pub type VqRow = [u16; 9];
 
 /// Extract the 9 VQ field indices from a channel-coded AMBE+2 frame.
 /// Inverts the scatter/channel-encode step so any encoder's wire output
-/// can be compared against neural logit heads.  Index order matches
-/// `FIELDS_DMR_3600X2450` (b0..b8).
+/// can be compared against neural logit heads.
 #[cfg(feature = "neural")]
 #[must_use]
-pub fn ambe_to_vq(frame: &dmr_types::AmbeFrame) -> [i64; 9] {
+pub fn ambe_to_vq(frame: &dmr_types::AmbeFrame) -> VqRow {
     neural::frame_to_vq(frame)
 }
 
 /// Diagnostic handle around the neural encoder that exposes the
-/// raw 9-int VQ row instead of channel-coded bytes.  Used by parity
+/// raw VQ row instead of channel-coded bytes.  Used by parity
 /// harnesses comparing tract output against a PT-canonical reference.
 #[cfg(feature = "neural")]
-pub struct NeuralEncoder(neural::NeuralVocoder);
+pub struct NeuralVqEncoder(neural::NeuralEncoder);
 
 #[cfg(feature = "neural")]
-impl NeuralEncoder {
+impl NeuralVqEncoder {
     pub fn open(model_path: &std::path::Path) -> Result<Self, VocoderError> {
-        Ok(Self(neural::NeuralVocoder::open(model_path)?))
+        Ok(Self(neural::NeuralEncoder::open(model_path)?))
     }
 
     /// `Ok(None)` until the warm-up window fills; then `Ok(Some(vq))`
-    /// per frame, where `vq[i]` is the argmax of the `i`-th logit head
-    /// in `FIELDS_DMR_3600X2450` order (`b0..b8`).
-    pub fn encode_vq(&mut self, pcm: &PcmFrame) -> Result<Option<[u16; 9]>, VocoderError> {
+    /// per frame, where `vq[i]` is the argmax of the `i`-th logit head.
+    pub fn encode_vq(&mut self, pcm: &PcmFrame) -> Result<Option<VqRow>, VocoderError> {
         self.0.encode_vq(pcm)
     }
 

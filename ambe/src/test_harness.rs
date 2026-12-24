@@ -1,19 +1,19 @@
-//! Shared test harness for any `Vocoder` implementation.
+//! Shared test harness for any `Decoder` implementation.
 //!
 //! Used by the per-backend integration tests in `ambe/tests/` and by
 //! the golden-file generator examples in `ambe/examples/`.
 
-use crate::Vocoder;
+use crate::Decoder;
 use crate::test_vectors::TEST_FRAMES;
 use dmr_types::PCM_SAMPLES;
 
-/// Decode all `TEST_FRAMES` through the given vocoder and concatenate
+/// Decode all `TEST_FRAMES` through the given decoder and concatenate
 /// the PCM output as little-endian i16 bytes.  State carries across
 /// frames, matching real-world use.
-pub fn decode_test_frames(vocoder: &mut dyn Vocoder) -> Vec<u8> {
+pub fn decode_test_frames(decoder: &mut dyn Decoder) -> Vec<u8> {
     let mut out = Vec::with_capacity(TEST_FRAMES.len() * PCM_SAMPLES * 2);
     for (i, frame) in TEST_FRAMES.iter().enumerate() {
-        let pcm = vocoder
+        let pcm = decoder
             .decode(Some(frame))
             .unwrap_or_else(|e| panic!("test frame {i} decode failed: {e}"));
         for sample in pcm {

@@ -17,7 +17,7 @@
 //! Defaults: input ambe/tests/fixtures/voice.wav, output
 //! /tmp/cross_loopback_<encode>_<decode>.wav.
 
-use ambe::Vocoder;
+use ambe::Codec;
 use dmr_types::AmbeFrame;
 use dmr_types::PCM_SAMPLES;
 use dmr_types::PcmFrame;
@@ -91,7 +91,7 @@ fn main() -> anyhow::Result<()> {
 
 /// Open the backend identified by `spec`.  See module docs for the
 /// recognized syntax.
-fn open_backend(spec: &str) -> anyhow::Result<Box<dyn Vocoder>> {
+fn open_backend(spec: &str) -> anyhow::Result<Codec> {
     if spec == "dynarmic" {
         return Ok(ambe::open_dynarmic());
     }

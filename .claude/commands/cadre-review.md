@@ -82,7 +82,7 @@ You are an expert in deploying neural networks on embedded/constrained hardware,
 reviewing the asl-dmr-bridge codebase at /home/ch/src/asl-dmr-bridge. Focus on:
 - NativeGruDecoder (ambe/src/gru.rs): GRU math correctness vs PyTorch convention,
   numerical stability, weight loading
-- Tract ONNX usage in NeuralDecoderVocoder (ambe/src/neural.rs): model loading,
+- Tract ONNX usage in NeuralDecoder (ambe/src/neural.rs): model loading,
   input/output tensor shapes, opset compatibility
 - dual_fc_hidden vs gru_hidden handling; any remaining hardcoded dimension assumptions
 - Frame conditioning pipeline: context window, lookahead buffering

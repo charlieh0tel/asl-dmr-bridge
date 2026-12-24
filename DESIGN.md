@@ -119,7 +119,11 @@ Configuration: `local_host`, `local_port`, `remote_host`, `remote_port`,
 ### AMBE Transcoder
 
 PCM <-> AMBE+2 transcoding. Implemented as a separate workspace crate (`ambe`)
-that abstracts over four backends behind a `Vocoder` trait:
+that abstracts over four backends behind `Encoder` and `Decoder` traits.
+Callers hold a `Codec`: either one backend serving both directions
+(`Codec::joint`: chip, AMBEserver session, dynarmic) or an independent
+encoder + decoder (`Codec::split`, e.g. neural encoder + dynarmic
+decoder).  Backends:
 
 - **ThumbDV** (serial): DVSI AMBE-3000 over USB-serial, DV3000 packet protocol.
 - **AMBEserver** (UDP): network client for an existing AMBEserver daemon,
@@ -140,8 +144,13 @@ DV3000 packet format (shared by ThumbDV and AMBEserver):
 - Types: 0x00 control, 0x01 AMBE, 0x02 audio.
 - AMBE+2 for DMR uses a specific RATEP (3600x2450) control configuration.
 
-`Vocoder::reset()` is called at every PTT-up boundary so a new stream
+`Codec::reset()` is called at every PTT-up boundary so a new stream
 doesn't inherit the previous stream's per-stream state.
+
+Neural codecs have lookahead: decoders lag input by 2 frames and the
+encoder by `context_lookahead` frames.  `Encoder::flush()` /
+`Decoder::flush()` return that pending output at end of stream (default:
+nothing).
 
 Frame sizes:
 - PCM: 160 samples x i16 = 320 bytes (20 ms at 8 kHz)
@@ -288,7 +297,7 @@ deinterleaved codeword makes chip FEC fail and output silence.
 33-byte burst
   -> split around SYNC/EMB -> 3 x 36-dibit codewords
   -> pack raw dibits (pack_dibits) -> AmbeFrame [u8; 9]
-  -> Vocoder::decode() (ThumbDV, AMBEserver, dynarmic, or neural)
+  -> Decoder::decode() (ThumbDV, AMBEserver, dynarmic, or neural)
      - hardware backends pass bytes through; chip deinterleaves + FEC
      - dynarmic emulates the MD380 firmware vocoder over the same
        on-air bits

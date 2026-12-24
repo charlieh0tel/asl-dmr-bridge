@@ -10,6 +10,8 @@ use super::ptt::PttMachine;
 use super::ptt::PttState;
 use super::*;
 use crate::dmrd::PACKET_SIZE;
+use ambe::Decoder;
+use ambe::Encoder;
 use dmr_events::CallDirection;
 use dmr_types::AMBE_FRAME_SIZE;
 use dmr_types::AmbeFrame;
@@ -23,53 +25,55 @@ use tokio::time::Instant;
 
 struct StubVocoder;
 
-impl Vocoder for StubVocoder {
+impl Encoder for StubVocoder {
     fn encode(&mut self, _pcm: &PcmFrame) -> Result<AmbeFrame, ambe::VocoderError> {
         Ok([0xAA; AMBE_FRAME_SIZE])
     }
+    fn set_gain(&mut self, _in_db: dsp::dB) -> Result<(), ambe::VocoderError> {
+        Ok(())
+    }
+}
+
+impl Decoder for StubVocoder {
     fn decode(&mut self, _ambe: Option<&AmbeFrame>) -> Result<PcmFrame, ambe::VocoderError> {
         Ok([1000i16; VOICE_SAMPLES])
     }
-    fn reset(&mut self) {}
-    fn set_gain(&mut self, _in_db: dsp::dB, _out_db: dsp::dB) -> Result<(), ambe::VocoderError> {
+    fn set_gain(&mut self, _out_db: dsp::dB) -> Result<(), ambe::VocoderError> {
         Ok(())
     }
 }
 
 /// Encodes by panicking, simulating an FFI-side panic in a real
 /// vocoder.  Used to exercise the fatal-vocoder cancel path.
-struct PanickingVocoder;
+struct PanickingEncoder;
+
+impl Encoder for PanickingEncoder {
+    fn encode(&mut self, _pcm: &PcmFrame) -> Result<AmbeFrame, ambe::VocoderError> {
+        panic!("simulated vocoder panic")
+    }
+    fn set_gain(&mut self, _in_db: dsp::dB) -> Result<(), ambe::VocoderError> {
+        Ok(())
+    }
+}
 
 /// Records every PCM frame passed to `encode` for post-hoc inspection.
-struct SpyVocoder {
+struct SpyEncoder {
     recorded: Arc<Mutex<Vec<PcmFrame>>>,
 }
 
-impl Vocoder for SpyVocoder {
+impl Encoder for SpyEncoder {
     fn encode(&mut self, pcm: &PcmFrame) -> Result<AmbeFrame, ambe::VocoderError> {
         self.recorded.lock().unwrap().push(*pcm);
         Ok([0u8; AMBE_FRAME_SIZE])
     }
-    fn decode(&mut self, _ambe: Option<&AmbeFrame>) -> Result<PcmFrame, ambe::VocoderError> {
-        Ok([0i16; VOICE_SAMPLES])
-    }
-    fn reset(&mut self) {}
-    fn set_gain(&mut self, _in_db: dsp::dB, _out_db: dsp::dB) -> Result<(), ambe::VocoderError> {
+    fn set_gain(&mut self, _in_db: dsp::dB) -> Result<(), ambe::VocoderError> {
         Ok(())
     }
 }
 
-impl Vocoder for PanickingVocoder {
-    fn encode(&mut self, _pcm: &PcmFrame) -> Result<AmbeFrame, ambe::VocoderError> {
-        panic!("simulated vocoder panic")
-    }
-    fn decode(&mut self, _ambe: Option<&AmbeFrame>) -> Result<PcmFrame, ambe::VocoderError> {
-        Ok([0i16; VOICE_SAMPLES])
-    }
-    fn reset(&mut self) {}
-    fn set_gain(&mut self, _in_db: dsp::dB, _out_db: dsp::dB) -> Result<(), ambe::VocoderError> {
-        Ok(())
-    }
+/// `encoder` for TX, `StubVocoder` for RX.
+fn with_encoder(encoder: impl Encoder + 'static) -> Codec {
+    Codec::split(Box::new(encoder), Box::new(StubVocoder))
 }
 
 type TestMachine = (
@@ -133,6 +137,10 @@ fn make_machine() -> TestMachine {
 }
 
 fn make_machine_with_lookup(callsign_lookup: Option<CallsignLookup>) -> TestMachine {
+    make_machine_with_codec(Codec::joint(StubVocoder), callsign_lookup)
+}
+
+fn make_machine_with_codec(codec: Codec, callsign_lookup: Option<CallsignLookup>) -> TestMachine {
     let cfg = test_voice_config();
     let (audio_tx, audio_rx) = mpsc::channel(16);
     let (dmrd_out, dmrd_out_rx) = outbound::channel(16);
@@ -141,7 +149,7 @@ fn make_machine_with_lookup(callsign_lookup: Option<CallsignLookup>) -> TestMach
         cfg,
         PttDiagnostics::default(),
         PttPolicy::default(),
-        Box::new(StubVocoder),
+        codec,
         audio_tx,
         dmrd_out,
         metadata_tx,
@@ -309,7 +317,7 @@ async fn rx_seq_gap_counts_dropped_ambe_frames() {
         test_voice_config(),
         PttDiagnostics::default(),
         PttPolicy::default(),
-        Box::new(StubVocoder),
+        Codec::joint(StubVocoder),
         audio_tx,
         dmrd_out,
         metadata_tx,
@@ -503,7 +511,7 @@ fn make_machine_with_callsign(callsign: &str) -> TestMachine {
         cfg,
         PttDiagnostics::default(),
         PttPolicy::default(),
-        Box::new(StubVocoder),
+        Codec::joint(StubVocoder),
         audio_tx,
         dmrd_out,
         metadata_tx,
@@ -909,7 +917,7 @@ impl Rig {
             metadata_tx,
             None,
             None,
-            Box::new(StubVocoder),
+            Codec::joint(StubVocoder),
             cfg,
             PttDiagnostics::default(),
             PttPolicy::default(),
@@ -1115,7 +1123,7 @@ async fn measure_filtered_rms(freq: f32) -> f32 {
         PttPolicy {
             pre_encode_filter: true,
         },
-        Box::new(SpyVocoder {
+        with_encoder(SpyEncoder {
             recorded: recorded.clone(),
         }),
         audio_tx,
@@ -1164,7 +1172,7 @@ async fn pre_encode_filter_output_matches_direct_filter() {
         PttPolicy {
             pre_encode_filter: true,
         },
-        Box::new(SpyVocoder {
+        with_encoder(SpyEncoder {
             recorded: recorded.clone(),
         }),
         audio_tx,
@@ -1240,7 +1248,7 @@ async fn vocoder_panic_cancels_voice_task() {
         test_voice_config(),
         PttDiagnostics::default(),
         PttPolicy::default(),
-        Box::new(PanickingVocoder),
+        with_encoder(PanickingEncoder),
         audio_tx,
         dmrd_out,
         metadata_tx,
