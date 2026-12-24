@@ -10,6 +10,7 @@ use super::ptt::PttMachine;
 use super::ptt::PttState;
 use super::*;
 use crate::dmrd::PACKET_SIZE;
+use crate::frame::extract_ambe;
 use ambe::Decoder;
 use ambe::Encoder;
 use dmr_events::CallDirection;
@@ -65,6 +66,43 @@ impl Encoder for SpyEncoder {
     fn encode(&mut self, pcm: &PcmFrame) -> Result<AmbeFrame, ambe::VocoderError> {
         self.recorded.lock().unwrap().push(*pcm);
         Ok([0u8; AMBE_FRAME_SIZE])
+    }
+    fn set_gain(&mut self, _in_db: dsp::dB) -> Result<(), ambe::VocoderError> {
+        Ok(())
+    }
+}
+
+/// Sample value of every PCM frame `TailDecoder::flush` returns.
+const TAIL_SAMPLE: i16 = -777;
+/// Frames of lookahead `TailDecoder` holds, like the neural decoders.
+const TAIL_FRAMES: usize = 2;
+/// AMBE frame `TailEncoder::flush` returns.
+const TAIL_AMBE: AmbeFrame = [0x55; AMBE_FRAME_SIZE];
+
+/// Stub decoder with a fixed lookahead tail for `flush`.
+struct TailDecoder;
+
+impl Decoder for TailDecoder {
+    fn decode(&mut self, _ambe: Option<&AmbeFrame>) -> Result<PcmFrame, ambe::VocoderError> {
+        Ok([1000i16; VOICE_SAMPLES])
+    }
+    fn flush(&mut self) -> Result<Vec<PcmFrame>, ambe::VocoderError> {
+        Ok(vec![[TAIL_SAMPLE; VOICE_SAMPLES]; TAIL_FRAMES])
+    }
+    fn set_gain(&mut self, _out_db: dsp::dB) -> Result<(), ambe::VocoderError> {
+        Ok(())
+    }
+}
+
+/// Stub encoder whose `flush` returns one buffered frame.
+struct TailEncoder;
+
+impl Encoder for TailEncoder {
+    fn encode(&mut self, _pcm: &PcmFrame) -> Result<AmbeFrame, ambe::VocoderError> {
+        Ok([0xAA; AMBE_FRAME_SIZE])
+    }
+    fn flush(&mut self) -> Result<Vec<AmbeFrame>, ambe::VocoderError> {
+        Ok(vec![TAIL_AMBE])
     }
     fn set_gain(&mut self, _in_db: dsp::dB) -> Result<(), ambe::VocoderError> {
         Ok(())
@@ -639,6 +677,82 @@ async fn tx_unkey_sends_terminator() {
     }
     let dmrd = Dmrd::parse(last.as_ref().unwrap()).unwrap();
     assert_eq!(dmrd.dtype_vseq, DATA_TYPE_VOICE_TERMINATOR);
+}
+
+/// Assert the decoder tail reaches FM on `stream_id` immediately
+/// before its unkey, i.e. ahead of the next stream's audio.
+fn assert_tail_precedes_unkey(audio_rx: &mut mpsc::Receiver<AudioFrame>, stream_id: u32) {
+    let frames: Vec<_> = std::iter::from_fn(|| audio_rx.try_recv().ok()).collect();
+    let unkey = frames
+        .iter()
+        .position(|f| !f.keyup && f.dmr_stream_id == Some(stream_id))
+        .expect("expected unkey");
+    assert!(unkey >= TAIL_FRAMES, "tail missing before unkey");
+    for f in &frames[unkey - TAIL_FRAMES..unkey] {
+        assert!(f.keyup);
+        assert_eq!(f.dmr_stream_id, Some(stream_id));
+        let samples = f.samples.expect("tail frame carries PCM");
+        assert!(samples.iter().all(|&s| s == TAIL_SAMPLE), "not tail PCM");
+    }
+}
+
+/// RX call with a voice burst through a decoder that holds a tail.
+async fn rx_with_tail() -> (PttMachine, mpsc::Receiver<AudioFrame>) {
+    let (mut m, audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine_with_codec(
+        Codec::split(Box::new(StubVocoder), Box::new(TailDecoder)),
+        None,
+    );
+    m.on_dmrd(&header_dmrd(0x31)).await;
+    m.on_dmrd(&voice_dmrd(0x31)).await;
+    (m, audio_rx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rx_terminator_flushes_decoder_before_unkey() {
+    let (mut m, mut audio_rx) = rx_with_tail().await;
+    m.on_dmrd(&terminator_dmrd(0x31)).await;
+    assert_tail_precedes_unkey(&mut audio_rx, 0x31);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rx_timeout_flushes_decoder_before_unkey() {
+    let (mut m, mut audio_rx) = rx_with_tail().await;
+    m.on_timeout().await;
+    assert_tail_precedes_unkey(&mut audio_rx, 0x31);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rx_stream_change_flushes_decoder_before_unkey() {
+    let (mut m, mut audio_rx) = rx_with_tail().await;
+    m.on_dmrd(&voice_dmrd(0x32)).await;
+    assert_tail_precedes_unkey(&mut audio_rx, 0x31);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rx_shutdown_flushes_decoder_before_unkey() {
+    let (mut m, mut audio_rx) = rx_with_tail().await;
+    m.on_shutdown().await;
+    assert_tail_precedes_unkey(&mut audio_rx, 0x31);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_unkey_flushes_encoder_tail_before_terminator() {
+    // One full burst, then unkey: the encoder tail goes out as one
+    // more burst (tail + AMBE silence padding) ahead of the terminator.
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) =
+        make_machine_with_codec(with_encoder(TailEncoder), None);
+    for _ in 0..FRAMES_PER_BURST {
+        m.on_audio(&voice_audio()).await;
+    }
+    m.on_audio(&unkey_audio()).await;
+    let out: Vec<_> = std::iter::from_fn(|| dmrd_out_rx.try_recv()).collect();
+    assert_tx_stream_order(&out);
+    assert_eq!(out.len(), 4, "header + burst + tail burst + term");
+    let tail = Dmrd::parse(out[2].packet()).unwrap();
+    assert_eq!(
+        extract_ambe(&tail.dmr_data),
+        [TAIL_AMBE, *ambe::SILENCE_FRAME, *ambe::SILENCE_FRAME]
+    );
 }
 
 /// Key up and send one full burst plus one leftover PCM frame, so

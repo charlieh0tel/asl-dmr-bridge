@@ -14,6 +14,7 @@ use dsp::biquad::BiquadCascade;
 use dsp::biquad::pre_encode_voice_8khz;
 
 use ambe::Codec;
+use ambe::SILENCE_FRAME;
 use ambe::VocoderError;
 use dmr_events::CallDirection;
 use dmr_events::CallMetadata;
@@ -349,64 +350,84 @@ impl PttMachine {
         }
     }
 
+    /// Run `op` on the codec inside `block_in_place`, refusing with
+    /// `Cancelled` before and after if the task is shutting down.  A
+    /// panic in `op` is fatal (`fatal_vocoder`) and surfaces as
+    /// `on_panic`.
+    fn run_codec<T>(
+        &self,
+        what: &'static str,
+        on_panic: fn(String) -> VocoderError,
+        op: impl FnOnce(&mut Codec) -> Result<T, VocoderError>,
+    ) -> Result<T, VocoderError> {
+        if self.cancel.is_cancelled() {
+            return Err(VocoderError::Cancelled);
+        }
+        let result = tokio::task::block_in_place(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                op(&mut self.vocoder.lock().expect("vocoder mutex poisoned"))
+            }))
+        });
+        match result {
+            Ok(_) if self.cancel.is_cancelled() => Err(VocoderError::Cancelled),
+            Ok(r) => r,
+            Err(_) => {
+                self.fatal_vocoder(&format!("{what} panic"));
+                Err(on_panic("vocoder panic".into()))
+            }
+        }
+    }
+
     /// `ambe = Some(frame)` decodes a real frame; `None` is a
     /// known-missing slot in the stream (RX seq gap), so the
     /// vocoder advances state and synthesizes compensation.
     async fn decode(&self, ambe: Option<AmbeFrame>) -> Result<PcmFrame, VocoderError> {
-        if self.cancel.is_cancelled() {
-            return Err(VocoderError::Decode("cancelled".into()));
-        }
-        let result = tokio::task::block_in_place(|| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.vocoder
-                    .lock()
-                    .expect("vocoder mutex poisoned")
-                    .decode(ambe.as_ref())
-            }))
-        });
-        match result {
-            Ok(r) => {
-                if self.cancel.is_cancelled() {
-                    Err(VocoderError::Decode("cancelled".into()))
-                } else {
-                    r
-                }
-            }
-            Err(_) => {
-                self.fatal_vocoder("decode panic");
-                Err(VocoderError::Decode("vocoder panic".into()))
-            }
-        }
+        self.run_codec("decode", VocoderError::Decode, |c| c.decode(ambe.as_ref()))
     }
 
     async fn encode(&mut self, mut pcm: PcmFrame) -> Result<AmbeFrame, VocoderError> {
         if let Some(f) = self.pre_encode_filter.as_mut() {
             f.process_pcm(&mut pcm);
         }
-        if self.cancel.is_cancelled() {
-            return Err(VocoderError::Encode("cancelled".into()));
+        self.run_codec("encode", VocoderError::Encode, |c| c.encode(&pcm))
+    }
+
+    /// End of an RX stream: play out the decoder's lookahead tail,
+    /// close per-call diagnostics, then unkey FM.  Must run before
+    /// the next `on_ptt_up`, whose reset discards the tail.
+    async fn finish_rx_stream(&mut self, stream_id: u32) {
+        let tail = self
+            .run_codec("decoder flush", VocoderError::Decode, |c| {
+                c.decoder().flush()
+            })
+            .unwrap_or_else(|e| {
+                warn!(stream_id, "decoder flush: {e}");
+                Vec::new()
+            });
+        for pcm in &tail {
+            super::diagnostics::record_pcm(
+                &mut self.diag.rx_recorder,
+                &mut self.diag.rx_levels,
+                pcm,
+                "rx",
+            );
         }
-        let result = tokio::task::block_in_place(|| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.vocoder
-                    .lock()
-                    .expect("vocoder mutex poisoned")
-                    .encode(&pcm)
-            }))
-        });
-        match result {
-            Ok(r) => {
-                if self.cancel.is_cancelled() {
-                    Err(VocoderError::Encode("cancelled".into()))
-                } else {
-                    r
+        if !tail.is_empty() {
+            match self.audio_tx.try_reserve_many(tail.len()) {
+                Ok(permits) => {
+                    for (permit, pcm) in permits.zip(tail) {
+                        permit.send(make_voice_frame(pcm, stream_id));
+                    }
+                }
+                Err(_) => {
+                    warn!(stream_id, "audio tx channel full, dropping decoder tail");
+                    self.stats
+                        .frames_dropped(CallDirection::DmrToFm, tail.len());
                 }
             }
-            Err(_) => {
-                self.fatal_vocoder("encode panic");
-                Err(VocoderError::Encode("vocoder panic".into()))
-            }
         }
+        self.on_rx_call_end(stream_id);
+        let _ = self.audio_tx.send(make_unkey_frame(Some(stream_id))).await;
     }
 
     /// Hook fired at every PTT-up boundary -- both TX (new TxCall)
@@ -596,21 +617,47 @@ impl PttMachine {
         }
     }
 
+    /// End of a TX call: encode the partial burst (silence-padded),
+    /// then emit the encoder's lookahead tail, if any, as further
+    /// bursts padded with the AMBE silence frame.  All before the
+    /// caller's terminator.
     async fn flush_tx(&mut self, tx: &mut TxCall) {
-        if tx.pcm_buf.is_empty() {
+        if !tx.pcm_buf.is_empty() {
+            tx.pcm_buf.resize(FRAMES_PER_BURST, SILENCE);
+            let pcm: [PcmFrame; FRAMES_PER_BURST] = tx.pcm_buf[..FRAMES_PER_BURST]
+                .try_into()
+                .expect("sliced to FRAMES_PER_BURST");
+            tx.pcm_buf.clear();
+            for frame in &pcm {
+                self.record_tx_frame(frame);
+            }
+            match self.build_tx_voice(&pcm, tx).await {
+                Some((pkt, times)) => self.try_send_voice_dmrd(pkt, times, "tx_flush_voice"),
+                None => self.drop_burst_fm_to_dmr(),
+            }
+        }
+        let t0 = Instant::now();
+        let tail = match self.run_codec("encoder flush", VocoderError::Encode, |c| {
+            c.encoder().flush()
+        }) {
+            Ok(tail) => tail,
+            Err(e) => {
+                warn!(stream_id = tx.stream_id, "encoder flush: {e}");
+                return;
+            }
+        };
+        if tail.is_empty() {
             return;
         }
-        tx.pcm_buf.resize(FRAMES_PER_BURST, SILENCE);
-        let pcm: [PcmFrame; FRAMES_PER_BURST] = tx.pcm_buf[..FRAMES_PER_BURST]
-            .try_into()
-            .expect("sliced to FRAMES_PER_BURST");
-        tx.pcm_buf.clear();
-        for frame in &pcm {
-            self.record_tx_frame(frame);
-        }
-        match self.build_tx_voice(&pcm, tx).await {
-            Some((pkt, times)) => self.try_send_voice_dmrd(pkt, times, "tx_flush_voice"),
-            None => self.drop_burst_fm_to_dmr(),
+        let per_frame = t0.elapsed() / u32::try_from(tail.len()).unwrap_or(u32::MAX);
+        for chunk in tail.chunks(FRAMES_PER_BURST) {
+            let mut ambe = [*SILENCE_FRAME; FRAMES_PER_BURST];
+            ambe[..chunk.len()].copy_from_slice(chunk);
+            for frame in &ambe {
+                self.diag.record_tx_ambe(frame);
+            }
+            let pkt = self.build_voice_burst(&ambe, tx);
+            self.try_send_voice_dmrd(pkt, [per_frame; FRAMES_PER_BURST], "tx_flush_tail");
         }
     }
 
@@ -690,11 +737,7 @@ impl PttMachine {
                     self.emit_clear_metadata();
                     self.stats
                         .call_end(CallDirection::DmrToFm, TerminationReason::Normal);
-                    self.on_rx_call_end(pkt.stream_id);
-                    let _ = self
-                        .audio_tx
-                        .send(make_unkey_frame(Some(pkt.stream_id)))
-                        .await;
+                    self.finish_rx_stream(pkt.stream_id).await;
                     self.state = PttState::RxHang(Instant::now() + self.config.hang_time);
                 }
             }
@@ -749,8 +792,7 @@ impl PttMachine {
                 if let Some(prior_sid) = prior_call_end {
                     self.stats
                         .call_end(CallDirection::DmrToFm, TerminationReason::Normal);
-                    self.on_rx_call_end(prior_sid);
-                    let _ = self.audio_tx.send(make_unkey_frame(Some(prior_sid))).await;
+                    self.finish_rx_stream(prior_sid).await;
                 }
                 if emit_call_start {
                     self.on_ptt_up();
@@ -968,11 +1010,7 @@ impl PttMachine {
                 self.emit_clear_metadata();
                 self.stats
                     .call_end(CallDirection::DmrToFm, TerminationReason::StreamTimeout);
-                self.on_rx_call_end(rx.stream_id);
-                let _ = self
-                    .audio_tx
-                    .send(make_unkey_frame(Some(rx.stream_id)))
-                    .await;
+                self.finish_rx_stream(rx.stream_id).await;
                 self.state = PttState::RxHang(Instant::now() + self.config.hang_time);
             }
             PttState::RxHang(_) => {
@@ -1007,11 +1045,7 @@ impl PttMachine {
                 self.emit_clear_metadata();
                 self.stats
                     .call_end(CallDirection::DmrToFm, TerminationReason::Shutdown);
-                self.on_rx_call_end(rx.stream_id);
-                let _ = self
-                    .audio_tx
-                    .send(make_unkey_frame(Some(rx.stream_id)))
-                    .await;
+                self.finish_rx_stream(rx.stream_id).await;
             }
             PttState::RxHang(_) => {
                 // Clear was already emitted on the Rx -> RxHang
