@@ -26,7 +26,10 @@ case "$1" in
             fi
         fi
         if [ -d /run/udev ]; then
+            # Reload, then replay "add" so an already-plugged ThumbDV
+            # gets latency_timer=1 without a replug.
             udevadm control --reload-rules >/dev/null 2>&1 || true
+            udevadm trigger --action=add --subsystem-match=usb-serial >/dev/null 2>&1 || true
         fi
         ;;
 esac
