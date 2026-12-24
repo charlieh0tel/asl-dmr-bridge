@@ -57,10 +57,10 @@ keep one client's predictor history out of the next client's stream.
 
 ## Latency budget
 
-The bridge's AMBEserver client waits 200 ms for a voice reply and
+The bridge's AMBEserver client waits 500 ms for a voice reply and
 2 s for a control reply (RESET / RATEP / GAIN), then fails the call.
 Each request first drains stale datagrams and replies of the wrong
 kind are skipped, so a reply that misses its deadline can't pair
 with the next request.  A backend that can't answer a voice frame
 well inside 20 ms can't keep up with the stream anyway; one that
-exceeds 200 ms drops frames instead of stalling the bridge.
+exceeds 500 ms drops frames instead of stalling the bridge.
