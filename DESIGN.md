@@ -241,7 +241,8 @@ a pong.
 
 #### Disconnect
 
-Send `RPTCL + repeater_id` on clean shutdown.
+Send `RPTCL + repeater_id` on clean shutdown, after forwarding any
+DMRD voice_task queued during `on_shutdown` (see below).
 
 ---
 
@@ -373,7 +374,11 @@ a stuck PTT can't re-key the network.  The lockout is a flag
 orthogonal to the state; inbound DMR RX proceeds normally during it.
 
 **Shutdown** (`on_shutdown`): on cancel, cleanly emit unkey (if Rx)
-or terminator (if Tx) so the peer sees a graceful end.
+or terminator (if Tx) so the peer sees a graceful end.  The
+consumers (Homebrew session, USRP tx) do not exit on cancel: they
+keep forwarding, unpaced, until voice_task drops its senders or
+`SHUTDOWN_DRAIN` elapses, so the terminator and unkey actually
+reach the wire.
 
 `voice_task` is an infallible `async fn` that dispatches events
 (on_dmrd / on_usrp / on_timeout / on_shutdown) to the PttMachine.

@@ -748,10 +748,10 @@ async fn tx_timeout_emits_terminator() {
 }
 
 /// Drive a TX call past `tx_timeout` while FM stays keyed; returns
-/// the control-channel packets emitted so far.
+/// the control packets emitted so far (voice bursts are discarded).
 async fn run_stuck_key_past_timeout(
     m: &mut PttMachine,
-    dmrd_control_rx: &mut mpsc::UnboundedReceiver<[u8; PACKET_SIZE]>,
+    dmrd_out_rx: &mut DmrdOutReceiver,
 ) -> Vec<Dmrd> {
     m.on_audio(&voice_audio()).await;
     if let PttState::Tx(ref mut tx) = m.state {
@@ -761,8 +761,11 @@ async fn run_stuck_key_past_timeout(
     for _ in 0..(3 * FRAMES_PER_BURST) {
         m.on_audio(&voice_audio()).await;
     }
-    std::iter::from_fn(|| dmrd_control_rx.try_recv().ok())
-        .map(|pkt| Dmrd::parse(&pkt).unwrap())
+    std::iter::from_fn(|| dmrd_out_rx.try_recv())
+        .filter_map(|out| match out {
+            Outbound::Control(pkt) => Some(Dmrd::parse(&pkt).unwrap()),
+            Outbound::Voice(_) => None,
+        })
         .collect()
 }
 
@@ -774,8 +777,8 @@ fn count_dtype(pkts: &[Dmrd], dtype: u8) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_timeout_locks_out_stuck_key() {
-    let (mut m, _audio_rx, _dmrd_voice_rx, mut dmrd_control_rx, _metadata_rx) = make_machine();
-    let pkts = run_stuck_key_past_timeout(&mut m, &mut dmrd_control_rx).await;
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
+    let pkts = run_stuck_key_past_timeout(&mut m, &mut dmrd_out_rx).await;
     assert_eq!(count_dtype(&pkts, DATA_TYPE_VOICE_HEADER), 1);
     assert_eq!(count_dtype(&pkts, DATA_TYPE_VOICE_TERMINATOR), 1);
     assert!(matches!(m.state, PttState::Idle));
@@ -783,23 +786,23 @@ async fn tx_timeout_locks_out_stuck_key() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_lockout_cleared_by_unkey() {
-    let (mut m, _audio_rx, _dmrd_voice_rx, mut dmrd_control_rx, _metadata_rx) = make_machine();
-    run_stuck_key_past_timeout(&mut m, &mut dmrd_control_rx).await;
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
+    run_stuck_key_past_timeout(&mut m, &mut dmrd_out_rx).await;
     m.on_audio(&unkey_audio()).await;
     assert!(
-        dmrd_control_rx.try_recv().is_err(),
+        dmrd_out_rx.try_recv().is_none(),
         "unkey in lockout must not emit a terminator"
     );
     m.on_audio(&voice_audio()).await;
     assert!(matches!(m.state, PttState::Tx(_)));
-    let hdr = Dmrd::parse(&dmrd_control_rx.try_recv().expect("expected header")).unwrap();
+    let hdr = Dmrd::parse(dmrd_out_rx.try_recv().expect("expected header").packet()).unwrap();
     assert_eq!(hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rx_allowed_during_tx_lockout() {
-    let (mut m, _audio_rx, _dmrd_voice_rx, mut dmrd_control_rx, _metadata_rx) = make_machine();
-    run_stuck_key_past_timeout(&mut m, &mut dmrd_control_rx).await;
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
+    run_stuck_key_past_timeout(&mut m, &mut dmrd_out_rx).await;
     m.on_dmrd(&header_dmrd(0x77)).await;
     assert!(matches!(m.state, PttState::Rx(_)));
     // RX ending must not clear the lockout: a still-stuck key stays
@@ -807,7 +810,7 @@ async fn rx_allowed_during_tx_lockout() {
     m.state = PttState::Idle;
     m.on_audio(&voice_audio()).await;
     assert!(matches!(m.state, PttState::Idle));
-    assert!(dmrd_control_rx.try_recv().is_err());
+    assert!(dmrd_out_rx.try_recv().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
