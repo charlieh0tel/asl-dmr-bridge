@@ -20,6 +20,7 @@
 
 use std::ops::RangeInclusive;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Instant;
 
@@ -31,8 +32,8 @@ use tracing::info;
 use tracing::warn;
 use tract_onnx::prelude::Framework;
 use tract_onnx::prelude::InferenceModelExt;
+use tract_onnx::prelude::IntoRunnable;
 use tract_onnx::prelude::IntoTensor;
-use tract_onnx::prelude::TypedModel;
 use tract_onnx::prelude::TypedRunnableModel;
 use tract_onnx::prelude::tract_ndarray;
 use tract_onnx::prelude::tvec;
@@ -496,7 +497,7 @@ fn ulaw_expand(mu: u8) -> i16 {
 pub(crate) struct NativeGruDecoder {
     /// Tract frame model: [1,5,9] i64 → [1,128] f32.  Called once/frame.
     /// v8+: also accepts voiced_flag [1] i64 as a second input.
-    frame_plan: TypedRunnableModel<TypedModel>,
+    frame_plan: Arc<TypedRunnableModel>,
     weights: GruWeights,
     /// Cumulative wall-time in the frame model (ns).
     frame_ns: u64,
@@ -631,7 +632,8 @@ impl NativeGruDecoder {
         self.frame_ns += frame_elapsed.as_nanos() as u64; // u128->u64: frame times are <<2^64 ns
 
         let cond_slice = frame_out[0]
-            .as_slice::<f32>()
+            .try_as_plain_ram()
+            .and_then(|v| v.as_slice::<f32>())
             .map_err(|e| VocoderError::Decode(format!("cond output: {e}")))?;
         if cond_slice.len() != COND_DIM {
             return Err(VocoderError::Decode(format!(
@@ -842,7 +844,7 @@ mod tests {
     /// absolute error.
     fn run_step_loop(
         label: &str,
-        step_plan: &TypedRunnableModel<TypedModel>,
+        step_plan: &Arc<TypedRunnableModel>,
         weights: &GruWeights,
         workspace: &mut GruWorkspace,
         cond: &[f32],
@@ -868,8 +870,14 @@ mod tests {
             let out = step_plan
                 .run(tvec![mu_t.into(), cond_t.into(), h_t.into()])
                 .expect("onnx step");
-            let mu_onnx_slice = out[0].as_slice::<i64>().expect("mu_out");
-            let h_onnx_slice = out[1].as_slice::<f32>().expect("h_out");
+            let mu_onnx_slice = out[0]
+                .try_as_plain_ram()
+                .and_then(|v| v.as_slice::<i64>())
+                .expect("mu_out");
+            let h_onnx_slice = out[1]
+                .try_as_plain_ram()
+                .and_then(|v| v.as_slice::<f32>())
+                .expect("h_out");
             let next_onnx = mu_onnx_slice[0] as u8;
             h_onnx.as_slice_mut().unwrap().copy_from_slice(h_onnx_slice);
 
@@ -1008,7 +1016,10 @@ mod tests {
         let frame_out = frame_plan
             .run(tvec![bits_tensor.into()])
             .expect("frame inference");
-        let cond_slice = frame_out[0].as_slice::<f32>().expect("cond output");
+        let cond_slice = frame_out[0]
+            .try_as_plain_ram()
+            .and_then(|v| v.as_slice::<f32>())
+            .expect("cond output");
         assert_eq!(cond_slice.len(), COND_DIM);
         let mut silence_cond = [0f32; COND_DIM];
         silence_cond.copy_from_slice(cond_slice);
