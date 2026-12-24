@@ -28,6 +28,7 @@ use tracing::warn;
 
 use crate::config::RuntimeConfig;
 use crate::network::NetworkProfile;
+use dmr_events::StatsEvent;
 use dmr_types::DmrId;
 use dmr_types::REPEATER_ID_WIRE_LEN;
 use dmr_wire::dmrd::Dmrd;
@@ -253,7 +254,7 @@ pub(crate) async fn run(
     config: &RuntimeConfig,
     password: &SecretString,
     profile: &dyn NetworkProfile,
-    dmrd_tx: mpsc::Sender<Dmrd>,
+    mut inbound: InboundDmrd,
     mut dmrd_out_rx: DmrdOutReceiver,
     control_tx: mpsc::Sender<ControlEvent>,
     cancel: CancellationToken,
@@ -265,7 +266,7 @@ pub(crate) async fn run(
             config,
             password,
             profile,
-            dmrd_tx.clone(),
+            &mut inbound,
             &mut dmrd_out_rx,
             &control_tx,
             cancel.clone(),
@@ -293,6 +294,55 @@ pub(crate) async fn run(
     }
 }
 
+/// Inbound DMRD hand-off to voice_task.  `try_send`, not
+/// `send().await`: a stalled voice_task must not stall pong handling
+/// and pings, or the session drops on missed pongs.  Drops are
+/// counted in stats and warned once per run of consecutive drops.
+pub(crate) struct InboundDmrd {
+    tx: mpsc::Sender<Dmrd>,
+    stats: Option<mpsc::Sender<StatsEvent>>,
+    /// Packets dropped since the last successful hand-off.
+    dropped: u64,
+}
+
+impl InboundDmrd {
+    pub(crate) fn new(tx: mpsc::Sender<Dmrd>, stats: Option<mpsc::Sender<StatsEvent>>) -> Self {
+        Self {
+            tx,
+            stats,
+            dropped: 0,
+        }
+    }
+
+    /// Hand `pkt` to voice_task, dropping it if the channel is full.
+    /// `false` if voice_task is gone.
+    fn forward(&mut self, pkt: Dmrd) -> bool {
+        match self.tx.try_send(pkt) {
+            Ok(()) => {
+                if self.dropped > 0 {
+                    warn!(
+                        "DMRD rx: voice_task channel drained after {} dropped packets",
+                        self.dropped
+                    );
+                    self.dropped = 0;
+                }
+                true
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if self.dropped == 0 {
+                    warn!("DMRD rx: voice_task channel full, dropping packets");
+                }
+                self.dropped += 1;
+                if let Some(stats) = &self.stats {
+                    let _ = stats.try_send(StatsEvent::DmrdInDrop);
+                }
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+}
+
 /// Error from a single connection attempt.  `authed` is true if auth
 /// succeeded at least once before the failure (used to reset backoff
 /// on transient drops after a healthy session).
@@ -316,7 +366,7 @@ async fn connect_once(
     config: &RuntimeConfig,
     password: &SecretString,
     profile: &dyn NetworkProfile,
-    dmrd_tx: mpsc::Sender<Dmrd>,
+    inbound: &mut InboundDmrd,
     dmrd_out_rx: &mut DmrdOutReceiver,
     control_tx: &mpsc::Sender<ControlEvent>,
     cancel: CancellationToken,
@@ -366,7 +416,7 @@ async fn connect_once(
         return Ok(());
     }
 
-    let result = keepalive_loop(&socket, config, &dmrd_tx, dmrd_out_rx, cancel.clone()).await;
+    let result = keepalive_loop(&socket, config, inbound, dmrd_out_rx, cancel.clone()).await;
 
     end_session(
         &socket,
@@ -506,7 +556,7 @@ async fn authenticate_inner(
 async fn keepalive_loop(
     socket: &UdpSocket,
     config: &RuntimeConfig,
-    dmrd_tx: &mpsc::Sender<Dmrd>,
+    inbound: &mut InboundDmrd,
     dmrd_out_rx: &mut DmrdOutReceiver,
     cancel: CancellationToken,
 ) -> Result<(), NetworkError> {
@@ -564,15 +614,8 @@ async fn keepalive_loop(
                             dtype_vseq = pkt.dtype_vseq,
                             "DMRD rx"
                         );
-                        // try_send, not send().await: a stalled
-                        // voice_task must not stall pong handling and
-                        // pings, or the session drops on missed pongs.
-                        match dmrd_tx.try_send(pkt) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                warn!("DMRD rx: voice_task channel full, dropping packet");
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+                        if !inbound.forward(pkt) {
+                            return Ok(());
                         }
                     }
                     InboundEvent::DmrdParseError(e) => {
@@ -964,7 +1007,8 @@ mod tests {
         let (_dmrd_out_tx, mut dmrd_out_rx) = outbound::channel(8);
         let cancel = CancellationToken::new();
 
-        keepalive_loop(&bridge, &config, &dmrd_tx, &mut dmrd_out_rx, cancel).await
+        let mut inbound = InboundDmrd::new(dmrd_tx, None);
+        keepalive_loop(&bridge, &config, &mut inbound, &mut dmrd_out_rx, cancel).await
     }
 
     #[tokio::test]
@@ -972,6 +1016,7 @@ mod tests {
         const VOICE_DEPTH: usize = 8;
         let (config, master, bridge) = keepalive_rig().await;
         let (dmrd_tx, _dmrd_rx) = mpsc::channel(8);
+        let mut inbound = InboundDmrd::new(dmrd_tx, None);
         let (dmrd_out_tx, mut dmrd_out_rx) = outbound::channel(VOICE_DEPTH);
         let header = [1u8; DMRD_PACKET_SIZE];
         let voice = [[2u8; DMRD_PACKET_SIZE], [3u8; DMRD_PACKET_SIZE]];
@@ -987,7 +1032,7 @@ mod tests {
         keepalive_loop(
             &bridge,
             &config,
-            &dmrd_tx,
+            &mut inbound,
             &mut dmrd_out_rx,
             CancellationToken::new(),
         )
@@ -1019,6 +1064,8 @@ mod tests {
         master.send_to(b"MSTNAK\x00\x12\xD6\x87", to).await.unwrap();
         // Capacity 1, never drained: the second DMRD finds it full.
         let (dmrd_tx, _dmrd_rx) = mpsc::channel(1);
+        let (stats_tx, mut stats_rx) = mpsc::channel(8);
+        let mut inbound = InboundDmrd::new(dmrd_tx, Some(stats_tx));
         let (_dmrd_out_tx, mut dmrd_out_rx) = outbound::channel(8);
 
         let result = tokio::time::timeout(
@@ -1026,7 +1073,7 @@ mod tests {
             keepalive_loop(
                 &bridge,
                 &config,
-                &dmrd_tx,
+                &mut inbound,
                 &mut dmrd_out_rx,
                 CancellationToken::new(),
             ),
@@ -1037,6 +1084,9 @@ mod tests {
             matches!(result, Err(NetworkError::MasterNak { stage: "keepalive" })),
             "got {result:?}"
         );
+        assert!(matches!(stats_rx.try_recv(), Ok(StatsEvent::DmrdInDrop)));
+        assert!(stats_rx.try_recv().is_err());
+        assert_eq!(inbound.dropped, 1);
     }
 
     #[tokio::test]

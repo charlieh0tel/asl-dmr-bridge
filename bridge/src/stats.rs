@@ -11,7 +11,9 @@
 //!   logging-noise floor).
 //!
 //! - **Heartbeat** (every `stats.heartbeat_interval`): cumulative
-//!   `calls`, `frames`, `drops` per direction since process start.
+//!   `calls`, `frames`, `drops` per direction since process start,
+//!   plus `dmrd_in_drops` (inbound DMRD packets dropped before the
+//!   voice task).
 //!   Suppressed when no frames advanced in either direction since
 //!   the previous tick if `stats.skip_idle_heartbeat` is true.
 //!
@@ -50,6 +52,9 @@ pub(crate) struct Stats {
     started_at: Instant,
     fm_to_dmr: DirectionStats,
     dmr_to_fm: DirectionStats,
+    /// Inbound DMRD packets dropped on a full voice-task channel
+    /// (`StatsEvent::DmrdInDrop`).
+    dmrd_in_drops: AtomicU64,
 }
 
 impl Stats {
@@ -58,6 +63,7 @@ impl Stats {
             started_at: Instant::now(),
             fm_to_dmr: DirectionStats::default(),
             dmr_to_fm: DirectionStats::default(),
+            dmrd_in_drops: AtomicU64::new(0),
         }
     }
 
@@ -177,6 +183,9 @@ pub(crate) async fn consume_events(
                     }
                 }
             }
+            StatsEvent::DmrdInDrop => {
+                stats.dmrd_in_drops.fetch_add(1, Ordering::Relaxed);
+            }
             StatsEvent::CallEnd { dir, reason } => {
                 let acc = match dir {
                     CallDirection::FmToDmr => fm_to_dmr.take(),
@@ -265,6 +274,7 @@ pub(crate) async fn heartbeat_task(
                     dmr_to_fm_calls = stats.dmr_to_fm.calls_completed.load(Ordering::Relaxed),
                     dmr_to_fm_frames = dmr_frames,
                     dmr_to_fm_drops = stats.dmr_to_fm.drops.load(Ordering::Relaxed),
+                    dmrd_in_drops = stats.dmrd_in_drops.load(Ordering::Relaxed),
                     "heartbeat"
                 );
             }
@@ -289,6 +299,7 @@ pub(crate) async fn summary_task(stats: Arc<Stats>, interval: Duration, cancel: 
     let mut prev_dmr_calls: u64 = 0;
     let mut prev_dmr_frames: u64 = 0;
     let mut prev_dmr_drops: u64 = 0;
+    let mut prev_dmrd_in_drops: u64 = 0;
     loop {
         tokio::select! {
             biased;
@@ -300,6 +311,7 @@ pub(crate) async fn summary_task(stats: Arc<Stats>, interval: Duration, cancel: 
                 let dmr_calls  = stats.dmr_to_fm.calls_completed.load(Ordering::Relaxed);
                 let dmr_frames = stats.dmr_to_fm.voice_frames.load(Ordering::Relaxed);
                 let dmr_drops  = stats.dmr_to_fm.drops.load(Ordering::Relaxed);
+                let dmrd_in_drops = stats.dmrd_in_drops.load(Ordering::Relaxed);
                 info!(
                     target: "bridge::stats::summary",
                     uptime_s = stats.started_at.elapsed().as_secs(),
@@ -310,6 +322,7 @@ pub(crate) async fn summary_task(stats: Arc<Stats>, interval: Duration, cancel: 
                     dmr_to_fm_calls  = dmr_calls  - prev_dmr_calls,
                     dmr_to_fm_frames = dmr_frames - prev_dmr_frames,
                     dmr_to_fm_drops  = dmr_drops  - prev_dmr_drops,
+                    dmrd_in_drops = dmrd_in_drops - prev_dmrd_in_drops,
                     "summary"
                 );
                 prev_fm_calls  = fm_calls;
@@ -318,6 +331,7 @@ pub(crate) async fn summary_task(stats: Arc<Stats>, interval: Duration, cancel: 
                 prev_dmr_calls  = dmr_calls;
                 prev_dmr_frames = dmr_frames;
                 prev_dmr_drops  = dmr_drops;
+                prev_dmrd_in_drops = dmrd_in_drops;
             }
         }
     }
@@ -361,6 +375,18 @@ mod tests {
         drop(tx);
         consume_events(stats.clone(), rx, Duration::ZERO).await;
         assert_eq!(stats.fm_to_dmr.drops.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.dmr_to_fm.drops.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn dmrd_in_drop_counts_apart_from_frame_drops() {
+        let stats = Arc::new(Stats::new());
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(StatsEvent::DmrdInDrop).await.unwrap();
+        tx.send(StatsEvent::DmrdInDrop).await.unwrap();
+        drop(tx);
+        consume_events(stats.clone(), rx, Duration::ZERO).await;
+        assert_eq!(stats.dmrd_in_drops.load(Ordering::Relaxed), 2);
         assert_eq!(stats.dmr_to_fm.drops.load(Ordering::Relaxed), 0);
     }
 }
