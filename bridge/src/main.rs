@@ -610,7 +610,7 @@ async fn async_main() -> anyhow::Result<()> {
                 voice_policy,
                 cancel,
             )
-            .await;
+            .await?;
             Ok(())
         }
     });

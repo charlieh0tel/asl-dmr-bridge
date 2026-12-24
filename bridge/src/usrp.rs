@@ -837,7 +837,8 @@ mod tests {
         tokio::time::timeout(RECV_TIMEOUT, voice)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .expect("clean exit");
         tokio::time::timeout(RECV_TIMEOUT, tx)
             .await
             .unwrap()

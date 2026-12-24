@@ -436,10 +436,11 @@ unkey are queued only as the codec budget expires, so the consumers
 must outlast it.  `SHUTDOWN_TIMEOUT` is separate: it bounds the
 runtime's wait for leftover blocking work after all branches return.
 
-`voice_task` is an infallible `async fn` that dispatches events
+`voice_task` is an `async fn` that dispatches events
 (on_dmrd / on_usrp / on_timeout / on_shutdown) to the PttMachine.
 All per-frame errors (decode, send-drop) are logged and the loop
-continues.
+continues.  It returns `Err(VocoderFailed)` only if the codec died,
+so the process exits non-zero after a clean shutdown.
 
 ---
 
@@ -485,7 +486,8 @@ read that hits `SERIAL_TIMEOUT=2s`) still stalls `voice_task` --
 BOTH ingress (DMR->FM) and egress (FM->DMR) -- for the duration, but
 USRP pacing, USRP receive and the Homebrew keepalive keep running
 in their own tasks.  A panicking codec call kills the thread; the
-next call sees it gone and cancels the bridge (`fatal_vocoder`).
+next call sees it gone and cancels the bridge (`fatal_vocoder`);
+the bridge then exits non-zero so systemd records a failure.
 
 **`try_send` drop warnings are problem sentinels, not noise.** The
 logs in `dmr-wire/src/voice/ptt.rs` ("audio tx channel full,
