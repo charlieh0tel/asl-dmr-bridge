@@ -8,6 +8,8 @@ use serde::Deserialize;
 
 const MAX_CALLSIGN_LEN: usize = 8;
 const FREQ_DIGITS: usize = 9;
+const MAX_LATITUDE_DEGREES: f64 = 90.0;
+const MAX_LONGITUDE_DEGREES: f64 = 180.0;
 
 /// Frequency in Hz. Must be non-zero and fit in 9 decimal digits
 /// (0 <= v <= 999_999_999) for the RPTC config packet wire format.
@@ -84,5 +86,58 @@ impl Callsign {
 impl fmt::Display for Callsign {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
+    }
+}
+
+/// Deserialize decimal degrees, rejecting non-finite values (TOML
+/// accepts `nan` / `inf`) and values outside `-max..=max`.
+fn deserialize_degrees<'de, D>(deserializer: D, what: &str, max: f64) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = f64::deserialize(deserializer)?;
+    if !v.is_finite() || v.abs() > max {
+        return Err(serde::de::Error::custom(format!(
+            "{what} must be a finite number of degrees in -{max}..={max}, got {v}"
+        )));
+    }
+    Ok(v)
+}
+
+/// Latitude in decimal degrees: finite, within -90..=90.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Latitude(f64);
+
+impl Latitude {
+    pub(crate) fn degrees(self) -> f64 {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for Latitude {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_degrees(deserializer, "latitude", MAX_LATITUDE_DEGREES).map(Latitude)
+    }
+}
+
+/// Longitude in decimal degrees: finite, within -180..=180.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Longitude(f64);
+
+impl Longitude {
+    pub(crate) fn degrees(self) -> f64 {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for Longitude {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_degrees(deserializer, "longitude", MAX_LONGITUDE_DEGREES).map(Longitude)
     }
 }

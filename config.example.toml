@@ -21,7 +21,8 @@ tx_freq = 439000000
 # tx_power = ""                 # default
 # DMR color code, 0..15.
 # color_code = 1                # default
-# Decimal degrees.
+# Decimal degrees: latitude -90..90, longitude -180..180 (nan / inf
+# rejected at load).
 # latitude = 0.0                # default
 # longitude = 0.0               # default
 # Antenna height, meters.
