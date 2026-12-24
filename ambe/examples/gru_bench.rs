@@ -15,6 +15,9 @@ struct Args {
     /// Number of frames to decode.
     #[arg(long, default_value_t = 500)]
     frames: usize,
+    /// Sampling temperature (0 = greedy argmax).
+    #[arg(long, default_value_t = 0.7)]
+    temperature: f32,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -22,8 +25,9 @@ fn main() -> anyhow::Result<()> {
     let model_dir = args.model_dir.as_deref().unwrap_or(&args.weights_dir);
     let frame_model = model_dir.join("decoder_frame.onnx");
 
-    let mut decoder = ambe::open_native_gru_decoder(&frame_model, &args.weights_dir, 0.7)
-        .context("open native GRU decoder")?;
+    let mut decoder =
+        ambe::open_native_gru_decoder(&frame_model, &args.weights_dir, args.temperature)
+            .context("open native GRU decoder")?;
 
     // All-zero source bits, channel-coded so FEC accepts the frame:
     // b0=0 is speech, so the full GRU step loop runs.
