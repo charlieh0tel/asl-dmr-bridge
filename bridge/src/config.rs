@@ -537,7 +537,9 @@ pub(crate) struct DmrConfig {
     pub(crate) tx_timeout: Duration,
 }
 
-/// Stuck-key safeguard for FM-side PTT that never releases.
+/// Stuck-key safeguard for FM-side PTT that never releases: on
+/// expiry the TX call ends and TX stays locked out until the FM side
+/// unkeys.
 fn default_tx_timeout() -> Duration {
     Duration::from_secs(180)
 }

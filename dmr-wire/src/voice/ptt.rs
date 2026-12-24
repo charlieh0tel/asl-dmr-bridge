@@ -188,6 +188,13 @@ pub(crate) struct PttMachine {
     callsign_lookup: Option<CallsignLookup>,
     cancel: CancellationToken,
     pub(crate) state: PttState,
+    /// Set when a TX call hits `tx_timeout`; cleared by the next FM
+    /// unkey.  While set, keyed FM audio is dropped so a stuck PTT
+    /// can't re-key the network in `tx_timeout`-long chunks.  Kept
+    /// orthogonal to `state` (not a `PttState` variant) so inbound
+    /// DMR RX still proceeds as from Idle during lockout without an
+    /// RX call silently clearing the lockout.
+    tx_locked_out: bool,
     diag: super::diagnostics::CallDiagnostics,
     /// FM->DMR pre-encode filter; resets at TX call start.
     pre_encode_filter: Option<BiquadCascade<3>>,
@@ -237,6 +244,7 @@ impl PttMachine {
             callsign_lookup,
             cancel,
             state: PttState::Idle,
+            tx_locked_out: false,
             diag,
             pre_encode_filter,
         }
@@ -851,6 +859,10 @@ impl PttMachine {
         }
 
         if !frame.keyup {
+            if self.tx_locked_out {
+                self.tx_locked_out = false;
+                info!("TX lockout cleared by unkey");
+            }
             // Unkey: if we were TX'ing, flush + terminator.  Stray
             // unkey while in Rx/RxHang/Idle is a no-op and must NOT
             // clobber state.
@@ -873,7 +885,7 @@ impl PttMachine {
             return;
         };
 
-        if matches!(self.state, PttState::Rx(_) | PttState::RxHang(_)) {
+        if self.tx_locked_out || matches!(self.state, PttState::Rx(_) | PttState::RxHang(_)) {
             return;
         }
 
@@ -970,7 +982,11 @@ impl PttMachine {
             PttState::Tx(mut tx) => {
                 let now = Instant::now();
                 if now >= tx.started + self.config.tx_timeout {
-                    warn!(stream_id = tx.stream_id, "TX timeout");
+                    warn!(
+                        stream_id = tx.stream_id,
+                        "TX timeout; locking out TX until unkey"
+                    );
+                    self.tx_locked_out = true;
                     self.flush_tx(&mut tx).await;
                     let term = self.build_tx_terminator(&mut tx);
                     self.send_control_dmrd(term, "tx_timeout_terminator");
