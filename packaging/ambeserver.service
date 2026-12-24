@@ -1,10 +1,9 @@
 [Unit]
 Description=AMBEserver UDP-to-serial proxy for a DVSI AMBE-3000R
 After=local-fs.target
-# Stop retrying after 5 failed starts in 5 min (config error, missing
-# hardware); `systemctl restart` once fixed.
-StartLimitIntervalSec=5min
-StartLimitBurst=5
+# Unattended node: never give up on transient failures (missing
+# hardware, network); usage/config errors are stopped below instead.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -19,8 +18,7 @@ EnvironmentFile=-/etc/default/ambeserver
 ExecStart=/usr/bin/ambeserver --serial "${SERIAL}" --baud "${BAUD}" --listen "${LISTEN}"
 Restart=on-failure
 RestartSec=5
-# 2 = clap usage error: retrying can't help.  Config-file errors exit
-# 1 like transient ones, so StartLimit* bounds those instead.
+# 2 = clap usage error (e.g. SERIAL unset): retrying can't help.
 RestartPreventExitStatus=2
 
 DynamicUser=yes

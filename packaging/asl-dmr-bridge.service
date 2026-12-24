@@ -3,10 +3,9 @@ Description=ASL3 to DMR bridge
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/etc/asl-dmr-bridge/config.toml
-# Stop retrying after 5 failed starts in 5 min (config error, missing
-# hardware); `systemctl restart` once fixed.
-StartLimitIntervalSec=5min
-StartLimitBurst=5
+# Unattended node: never give up on transient failures (missing
+# hardware, network); usage/config errors are stopped below instead.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -17,9 +16,9 @@ EnvironmentFile=-/etc/default/asl-dmr-bridge
 Environment=RUST_LOG=info
 ExecStart=/usr/bin/asl-dmr-bridge /etc/asl-dmr-bridge/config.toml
 Restart=on-failure
-RestartSec=5
-# 2 = clap usage error: retrying can't help.  Config-file errors exit
-# 1 like transient ones, so StartLimit* bounds those instead.
+# 10 s between restarts keeps a crash loop from hammering the BM master.
+RestartSec=10
+# 2 = clap usage error: retrying can't help.
 RestartPreventExitStatus=2
 
 # ThumbDV access (FTDI serial in /dev/ttyUSB*) needs "dialout" on
