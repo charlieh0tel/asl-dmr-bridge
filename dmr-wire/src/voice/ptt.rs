@@ -79,12 +79,10 @@ const GAP_BOUNDARY_PACKETS: u8 = 3;
 /// a late frame plays late and the shortfall is never made up.
 const TRANSCODE_BUDGET: Duration = Duration::from_millis(20);
 
+/// An inbound DMR call being decoded to FM.
 pub(crate) struct RxCall {
     pub(crate) stream_id: u32,
-    src_id: dmr_types::SubscriberId,
-    dst_id: u32,
-    slot: dmr_types::Slot,
-    started: Instant,
+    /// When the last voice burst arrived; drives `stream_timeout`.
     last_voice: Instant,
     /// Last DMRD `seq` on a voice frame for this stream.  `None` until
     /// the first voice frame; thereafter, `Some(s)` so the next frame
@@ -420,10 +418,9 @@ impl PttMachine {
             .await
     }
 
-    /// End of an RX stream: play out the decoder's lookahead tail,
-    /// close per-call diagnostics, then unkey FM.  Must run before
-    /// the next `on_ptt_up`, whose reset discards the tail.
-    async fn finish_rx_stream(&mut self, stream_id: u32) {
+    /// Play out the decoder's lookahead tail on `stream_id`.  Must run
+    /// before the next `on_ptt_up`, whose reset discards the tail.
+    async fn flush_decoder_tail(&mut self, stream_id: u32) {
         let tail = self
             .run_codec("decoder flush", VocoderError::Decode, |c| {
                 c.decoder().flush()
@@ -455,8 +452,57 @@ impl PttMachine {
                 }
             }
         }
-        self.on_rx_call_end(stream_id);
-        let _ = self.audio_tx.send(make_unkey_frame(Some(stream_id))).await;
+    }
+
+    /// End an RX call; every RX end (terminator, stream timeout,
+    /// stream change, shutdown) goes through here.  Clears FM
+    /// metadata, reports the call end, plays out the decoder tail,
+    /// closes per-call diagnostics, then unkeys FM.  The caller sets
+    /// the next state.
+    async fn end_rx_call(&mut self, rx: RxCall, reason: TerminationReason) {
+        self.emit_clear_metadata();
+        self.stats.call_end(CallDirection::DmrToFm, reason);
+        self.flush_decoder_tail(rx.stream_id).await;
+        self.on_rx_call_end(rx.stream_id);
+        let _ = self
+            .audio_tx
+            .send(make_unkey_frame(Some(rx.stream_id)))
+            .await;
+    }
+
+    /// Start an RX call on `pkt`'s stream.  `last_seq` seeds gap
+    /// detection: `None` for a header (its seq is no baseline),
+    /// `Some` for an implicit start on a voice burst.
+    fn start_rx_call(&mut self, pkt: &Dmrd, last_seq: Option<u8>) {
+        self.stats
+            .call_start(CallDirection::DmrToFm, pkt.src_id, pkt.dst_id, pkt.slot);
+        self.on_ptt_up();
+        self.warm_decoder_cache();
+        self.on_rx_call_start(pkt.stream_id);
+        self.emit_call_metadata(pkt);
+        self.state = PttState::Rx(RxCall {
+            stream_id: pkt.stream_id,
+            last_voice: Instant::now(),
+            last_seq,
+        });
+    }
+
+    /// If in Rx on a stream other than `pkt`'s, end that call so the
+    /// new stream starts clean.  Returns `true` if still in Rx on
+    /// `pkt`'s stream.
+    async fn end_rx_on_stream_change(&mut self, pkt: &Dmrd) -> bool {
+        let PttState::Rx(rx) = &self.state else {
+            return false;
+        };
+        if rx.stream_id == pkt.stream_id {
+            return true;
+        }
+        info!(old = rx.stream_id, new = pkt.stream_id, "RX stream change");
+        let PttState::Rx(rx) = self.take_state() else {
+            unreachable!("just matched Rx");
+        };
+        self.end_rx_call(rx, TerminationReason::Normal).await;
+        false
     }
 
     /// Hook fired at every PTT-up boundary -- both TX (new TxCall)
@@ -742,7 +788,7 @@ impl PttMachine {
                 // BM (and most DMR masters) sends 3 redundant voice
                 // headers per call for FEC; suppress the duplicates so
                 // the log + metadata emission fire once per stream.
-                if matches!(&self.state, PttState::Rx(rx) if rx.stream_id == pkt.stream_id) {
+                if self.end_rx_on_stream_change(pkt).await {
                     return;
                 }
                 info!(
@@ -752,22 +798,7 @@ impl PttMachine {
                     "RX header"
                 );
                 check_voice_lc(pkt);
-                self.emit_call_metadata(pkt);
-                let now = Instant::now();
-                self.stats
-                    .call_start(CallDirection::DmrToFm, pkt.src_id, pkt.dst_id, pkt.slot);
-                self.on_ptt_up();
-                self.warm_decoder_cache();
-                self.on_rx_call_start(pkt.stream_id);
-                self.state = PttState::Rx(RxCall {
-                    stream_id: pkt.stream_id,
-                    src_id: pkt.src_id,
-                    dst_id: pkt.dst_id,
-                    slot: pkt.slot,
-                    started: now,
-                    last_voice: now,
-                    last_seq: None,
-                });
+                self.start_rx_call(pkt, None);
             }
             FrameType::DataSync if pkt.dtype_vseq == DATA_TYPE_VOICE_TERMINATOR => {
                 // matches! ends the immutable borrow on self.state before
@@ -777,37 +808,23 @@ impl PttMachine {
                 if same_stream {
                     info!(stream_id = pkt.stream_id, "RX terminator");
                     check_voice_lc(pkt);
-                    self.emit_clear_metadata();
-                    self.stats
-                        .call_end(CallDirection::DmrToFm, TerminationReason::Normal);
-                    self.finish_rx_stream(pkt.stream_id).await;
+                    let PttState::Rx(rx) = self.take_state() else {
+                        unreachable!("just matched Rx");
+                    };
+                    self.end_rx_call(rx, TerminationReason::Normal).await;
                     self.state = PttState::RxHang(Instant::now() + self.config.hang_time);
                 }
             }
             FrameType::Voice | FrameType::VoiceSync => {
-                // Update existing Rx or implicit-start from Idle/RxHang.
-                // Tx already excluded above, so the else branch covers
-                // only Idle/RxHang.  Emission of the call-boundary
-                // events is deferred until after the borrow on
-                // self.state ends.
-                let mut emit_metadata = false;
-                let mut emit_call_start = false;
-                let mut prior_call_end: Option<u32> = None;
+                // Continue the current Rx stream, or (Idle / RxHang /
+                // after ending a different stream) start one
+                // implicitly.  Tx already excluded above.
                 let mut seq_gap: u8 = 0;
-                let now = Instant::now();
-                if let PttState::Rx(rx) = &mut self.state {
-                    if rx.stream_id != pkt.stream_id {
-                        info!(old = rx.stream_id, new = pkt.stream_id, "RX stream change");
-                        emit_metadata = true;
-                        emit_call_start = true;
-                        prior_call_end = Some(rx.stream_id);
-                        rx.stream_id = pkt.stream_id;
-                        rx.src_id = pkt.src_id;
-                        rx.dst_id = pkt.dst_id;
-                        rx.slot = pkt.slot;
-                        rx.started = now;
-                        rx.last_seq = None;
-                    } else if let Some(last) = rx.last_seq {
+                if !self.end_rx_on_stream_change(pkt).await {
+                    debug!(stream_id = pkt.stream_id, "RX implicit start");
+                    self.start_rx_call(pkt, Some(pkt.seq));
+                } else if let PttState::Rx(rx) = &mut self.state {
+                    if let Some(last) = rx.last_seq {
                         // Wrapping delta to expected (last+1).  0 = in
                         // order; 1..128 = gap; >=128 = reorder/dup, no
                         // count.  See RxCall.last_seq doc.
@@ -817,35 +834,7 @@ impl PttMachine {
                         }
                     }
                     rx.last_seq = Some(pkt.seq);
-                    rx.last_voice = now;
-                } else {
-                    debug!(stream_id = pkt.stream_id, "RX implicit start");
-                    emit_metadata = true;
-                    emit_call_start = true;
-                    self.state = PttState::Rx(RxCall {
-                        stream_id: pkt.stream_id,
-                        src_id: pkt.src_id,
-                        dst_id: pkt.dst_id,
-                        slot: pkt.slot,
-                        started: now,
-                        last_voice: now,
-                        last_seq: Some(pkt.seq),
-                    });
-                }
-                if let Some(prior_sid) = prior_call_end {
-                    self.stats
-                        .call_end(CallDirection::DmrToFm, TerminationReason::Normal);
-                    self.finish_rx_stream(prior_sid).await;
-                }
-                if emit_call_start {
-                    self.on_ptt_up();
-                    self.warm_decoder_cache();
-                    self.on_rx_call_start(pkt.stream_id);
-                    self.stats
-                        .call_start(CallDirection::DmrToFm, pkt.src_id, pkt.dst_id, pkt.slot);
-                }
-                if emit_metadata {
-                    self.emit_call_metadata(pkt);
+                    rx.last_voice = Instant::now();
                 }
                 if seq_gap > 0 {
                     self.stats.frames_dropped(
@@ -859,6 +848,10 @@ impl PttMachine {
                     self.diag.record_rx_ambe(frame);
                 }
                 let gap_frames = if seq_gap > GAP_BOUNDARY_PACKETS {
+                    // Same stream, so no unkey, but the audio before
+                    // the gap is complete: play out its decoder tail
+                    // rather than let the reset discard it.
+                    self.flush_decoder_tail(pkt.stream_id).await;
                     self.on_ptt_up();
                     0
                 } else {
@@ -1062,10 +1055,7 @@ impl PttMachine {
         match self.take_state() {
             PttState::Rx(rx) => {
                 warn!(stream_id = rx.stream_id, "RX stream timeout");
-                self.emit_clear_metadata();
-                self.stats
-                    .call_end(CallDirection::DmrToFm, TerminationReason::StreamTimeout);
-                self.finish_rx_stream(rx.stream_id).await;
+                self.end_rx_call(rx, TerminationReason::StreamTimeout).await;
                 self.state = PttState::RxHang(Instant::now() + self.config.hang_time);
             }
             PttState::RxHang(_) => {
@@ -1103,10 +1093,7 @@ impl PttMachine {
         let _ = self.shutdown_deadline();
         match self.take_state() {
             PttState::Rx(rx) => {
-                self.emit_clear_metadata();
-                self.stats
-                    .call_end(CallDirection::DmrToFm, TerminationReason::Shutdown);
-                self.finish_rx_stream(rx.stream_id).await;
+                self.end_rx_call(rx, TerminationReason::Shutdown).await;
             }
             PttState::RxHang(_) => {
                 // Clear was already emitted on the Rx -> RxHang
