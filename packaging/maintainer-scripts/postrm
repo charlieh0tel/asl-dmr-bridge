@@ -1,27 +1,23 @@
 #!/bin/sh
 set -e
 
-if [ -d /run/systemd/system ]; then
-    case "$1" in
-        remove|purge)
-            deb-systemd-helper remove asl-dmr-bridge.service >/dev/null 2>&1 || true
-            deb-systemd-helper remove ambeserver.service >/dev/null 2>&1 || true
-            deb-systemd-helper remove asl-dmr-bridge-update-subscribers.timer >/dev/null 2>&1 || true
-            ;;
-    esac
-    if [ "$1" = "purge" ]; then
-        deb-systemd-helper purge asl-dmr-bridge.service >/dev/null 2>&1 || true
-        deb-systemd-helper purge ambeserver.service >/dev/null 2>&1 || true
-        deb-systemd-helper purge asl-dmr-bridge-update-subscribers.timer >/dev/null 2>&1 || true
-        deb-systemd-helper unmask asl-dmr-bridge.service >/dev/null 2>&1 || true
-        deb-systemd-helper unmask ambeserver.service >/dev/null 2>&1 || true
-        deb-systemd-helper unmask asl-dmr-bridge-update-subscribers.timer >/dev/null 2>&1 || true
-    fi
+UNITS="asl-dmr-bridge.service ambeserver.service asl-dmr-bridge-update-subscribers.timer"
+
+if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload >/dev/null || true
 fi
 
 if [ "$1" = "purge" ]; then
+    # Not gated on a live systemd: purge only drops /etc/systemd
+    # links and deb-systemd-helper state.  The helper may already be
+    # gone if init-system-helpers was removed first.
+    if [ -x /usr/bin/deb-systemd-helper ]; then
+        # shellcheck disable=SC2086 # word-split the unit list
+        deb-systemd-helper purge $UNITS >/dev/null || true
+    fi
     rm -rf /etc/asl-dmr-bridge /var/lib/asl-dmr-bridge
 fi
 
 #DEBHELPER#
+
 exit 0

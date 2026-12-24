@@ -1,6 +1,26 @@
 #!/bin/sh
 set -e
 
+# Units enabled for boot on first install.  No auto-start: both
+# services need operator config (config.toml; SERIAL).
+UNITS="asl-dmr-bridge.service ambeserver.service asl-dmr-bridge-update-subscribers.timer"
+
+case "$1" in
+    configure|abort-upgrade|abort-deconfigure|abort-remove)
+        # debhelper's pattern: enable on first install; on upgrade
+        # re-enable only if it was enabled, so an admin's disable
+        # sticks.  deb-systemd-helper only edits /etc/systemd links and
+        # its state, so it runs without a live systemd (chroot, image).
+        for unit in $UNITS; do
+            if deb-systemd-helper --quiet was-enabled "$unit"; then
+                deb-systemd-helper enable "$unit" >/dev/null || true
+            else
+                deb-systemd-helper update-state "$unit" >/dev/null || true
+            fi
+        done
+        ;;
+esac
+
 case "$1" in
     configure)
         install -d -m 0755 /etc/asl-dmr-bridge
@@ -8,13 +28,9 @@ case "$1" in
             systemd-tmpfiles --create /usr/lib/tmpfiles.d/asl-dmr-bridge.conf >/dev/null 2>&1 || true
         fi
         if [ -d /run/systemd/system ]; then
-            # Enable for boot.  No auto-start: both services need
-            # operator config (config.toml; SERIAL).
-            deb-systemd-helper enable asl-dmr-bridge.service >/dev/null 2>&1 || true
-            deb-systemd-helper enable ambeserver.service >/dev/null 2>&1 || true
-            deb-systemd-helper enable asl-dmr-bridge-update-subscribers.timer >/dev/null 2>&1 || true
+            # Pick up new/changed unit files before (re)starting.
+            systemctl --system daemon-reload >/dev/null || true
             deb-systemd-invoke start asl-dmr-bridge-update-subscribers.timer >/dev/null 2>&1 || true
-
             if [ -n "$2" ]; then
                 # Upgrade: restart ambeserver automatically; ask for the
                 # bridge so a mid-call drop happens at a quiet moment.
@@ -35,4 +51,5 @@ case "$1" in
 esac
 
 #DEBHELPER#
+
 exit 0
