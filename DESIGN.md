@@ -150,7 +150,8 @@ doesn't inherit the previous stream's per-stream state.
 Neural codecs have lookahead: decoders lag input by 2 frames and the
 encoder by `context_lookahead` frames.  `Encoder::flush()` /
 `Decoder::flush()` return that pending output at end of stream (default:
-nothing).
+nothing), so the last ~40 ms of an over is played out instead of being
+discarded by the next `reset()`.
 
 Frame sizes:
 - PCM: 160 samples x i16 = 320 bytes (20 ms at 8 kHz)
@@ -357,16 +358,19 @@ Half-duplex: RX and RxHang block TX; TX blocks RX.
 - In Tx: append PCM; every 3 frames, encode to AMBE, assemble burst
   with SYNC (burst A) or EMB-with-LC-fragment (bursts B-E) or null
   EMB (burst F), send DMRD.
-- USRP `keyup=0` in Tx: flush partial burst with silence padding,
-  send voice terminator DMRD, back to Idle.
+- USRP `keyup=0` in Tx: flush partial burst with silence padding, then
+  any encoder lookahead tail (`Encoder::flush`) as further bursts padded
+  with the AMBE silence frame, send voice terminator DMRD, back to Idle.
 - Ignored in Rx / RxHang.
 
 **DMR -> ASL3** (`on_dmrd`):
 - DMRD voice header on configured slot/TG/call_type: enter Rx state.
 - DMRD voice (or implicit Rx start from Idle/RxHang): extract three
   AMBE codewords from the burst, decode each, emit USRP voice frames.
-- DMRD terminator with matching stream_id: send USRP unkey, enter
-  RxHang for configured `hang_time`.
+- DMRD terminator with matching stream_id: send the decoder's lookahead
+  tail (`Decoder::flush`) as USRP voice, then USRP unkey, enter RxHang
+  for configured `hang_time`.  Every RX end (terminator, stream timeout,
+  stream change, shutdown) flushes the same way before unkeying.
 - Ignored in Tx.
 
 **Stream timeout** (`on_timeout`): if `stream_timeout` elapses in Rx
