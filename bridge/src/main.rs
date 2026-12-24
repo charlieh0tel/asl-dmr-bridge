@@ -16,23 +16,29 @@ use anyhow::Context;
 use clap::Parser;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
-/// Upper bound on how long we wait for blocking vocoder tasks to
-/// drain during tokio runtime shutdown.  A stuck serial read can
-/// hold a `spawn_blocking` thread up to `SERIAL_TIMEOUT` (2s), plus
-/// small slack.
+/// Upper bound on how long tokio runtime shutdown waits for leftover
+/// `spawn_blocking` work (e.g. a subscriber CSV reload).  The codec
+/// runs on its own detached thread, which is not waited for; its
+/// post-cancel work is bounded by `SHUTDOWN_DRAIN`.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Upper bound on how long the outbound consumers (Homebrew session,
-/// USRP tx) keep forwarding after cancel so voice_task's on_shutdown
-/// terminator and unkey reach the peers.  Normally ends early when
-/// voice_task drops its senders; the bound only guards against a
-/// sender that never closes.  Same vocoder-stall budget as
-/// `SHUTDOWN_TIMEOUT`.
+/// Post-cancel budget for the shutdown drain, from cancel:
+/// - voice_task's codec work in on_shutdown (final partial burst,
+///   decoder / encoder flush); past it codec calls return `Cancelled`
+///   (`VoiceConfig::shutdown_drain`).
+/// - the outbound consumers (Homebrew session, USRP tx), which keep
+///   forwarding so the terminator and unkey reach the peers.  Normally
+///   ends early when voice_task drops its senders; the bound only
+///   guards against a sender that never closes.
+///
+/// Covers one backend I/O timeout (ThumbDV serial / AMBEserver UDP,
+/// 2 s) plus slack.
 const SHUTDOWN_DRAIN: Duration = SHUTDOWN_TIMEOUT;
 
 use crate::cli::Args;
@@ -196,11 +202,11 @@ async fn resolve_socket_addr(host: &str, port: u16) -> anyhow::Result<SocketAddr
 /// prior table stays in place, so a transient bad CSV doesn't blank
 /// out callsign enrichment.
 ///
-/// Runs as a try_join! branch on the main task so panics propagate
-/// up cleanly (process exits, systemd restarts).  `Subscribers::load`
-/// is sync I/O via the csv crate -- wrapped in `spawn_blocking` so a
-/// slow reload doesn't stall the voice / homebrew branches sharing
-/// this task.
+/// Runs as a bridge branch (`spawn_branch`), so a panic -- including
+/// one re-raised from the loader -- shuts the bridge down and is
+/// re-raised from main (process exits, systemd restarts).
+/// `Subscribers::load` is sync csv I/O, so it runs in `spawn_blocking`
+/// rather than holding a runtime worker.
 async fn subscriber_refresh(
     state: Arc<std::sync::RwLock<Arc<Subscribers>>>,
     path: PathBuf,
@@ -246,6 +252,48 @@ impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.cancel();
     }
+}
+
+/// One top-level bridge task; see `spawn_branch`.
+type Branch = JoinHandle<anyhow::Result<()>>;
+
+/// Spawn `branch` as its own task.  Its exit -- `Ok`, `Err` or panic
+/// -- trips `cancel`, starting an orderly shutdown of the siblings.
+fn spawn_branch(
+    cancel: &CancellationToken,
+    branch: impl Future<Output = anyhow::Result<()>> + Send + 'static,
+) -> Branch {
+    let guard = CancelOnDrop(cancel.clone());
+    tokio::spawn(async move {
+        let _guard = guard;
+        branch.await
+    })
+}
+
+/// Wait for every branch.  Reports the first error in `branches`
+/// order; a panic wins over errors and is re-raised once all
+/// branches have finished their shutdown.
+async fn join_branches(branches: Vec<Branch>) -> anyhow::Result<()> {
+    let mut first_err = None;
+    let mut first_panic = None;
+    for branch in branches {
+        match branch.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                first_err.get_or_insert(e);
+            }
+            Err(e) if e.is_panic() => {
+                first_panic.get_or_insert(e.into_panic());
+            }
+            Err(e) => {
+                first_err.get_or_insert(e.into());
+            }
+        }
+    }
+    if let Some(payload) = first_panic {
+        std::panic::resume_unwind(payload);
+    }
+    first_err.map_or(Ok(()), Err)
 }
 
 /// Spawn a task that cancels the token on SIGINT or SIGTERM.
@@ -527,189 +575,200 @@ async fn async_main() -> anyhow::Result<()> {
         "FM->DMR pre-encode filter"
     );
 
-    // Each branch trips `cancel` on its own exit (Ok, Err, or natural
-    // completion).  With `join!` (not `try_join!`) all siblings then
-    // drain through their cancel-aware paths -- voice_task gets to
-    // run on_shutdown (terminator + unkey to peers) instead of being
-    // dropped at its next .await mid-call.
-    let voice = async {
-        dmr_wire::voice::voice_task(
-            dmrd_in_rx,
-            audio_in_rx,
-            voice_ctl_rx,
-            audio_out_tx,
-            dmrd_out_tx,
-            metadata_tx,
-            Some(stats_tx),
-            callsign_lookup,
-            vocoder,
-            voice_config,
-            voice_diagnostics,
-            voice_policy,
-            cancel.clone(),
-        )
-        .await;
-        cancel.cancel();
-        anyhow::Ok(())
-    };
-    let homebrew = async {
-        let r = homebrew_client::run(
-            &config,
-            &config.network.password,
-            profile.as_ref(),
-            dmrd_in_tx,
-            dmrd_out_rx,
-            voice_ctl_tx,
-            cancel.clone(),
-        )
-        .await
-        .map_err(anyhow::Error::from);
-        cancel.cancel();
-        r
-    };
+    // Each branch is its own task, so a slow branch (codec stall,
+    // blocking reload) cannot starve the others' timers and sockets.
+    // `spawn_branch` trips `cancel` when a branch exits (Ok, Err or
+    // panic); the siblings then drain through their cancel-aware
+    // paths -- voice_task runs on_shutdown (terminator + unkey to
+    // peers) and the consumers forward it before exiting.
+    let config = Arc::new(config);
+    let voice = spawn_branch(&cancel, {
+        let cancel = cancel.clone();
+        async move {
+            dmr_wire::voice::voice_task(
+                dmrd_in_rx,
+                audio_in_rx,
+                voice_ctl_rx,
+                audio_out_tx,
+                dmrd_out_tx,
+                metadata_tx,
+                Some(stats_tx),
+                callsign_lookup,
+                vocoder,
+                voice_config,
+                voice_diagnostics,
+                voice_policy,
+                cancel,
+            )
+            .await;
+            Ok(())
+        }
+    });
+    let homebrew = spawn_branch(&cancel, {
+        let config = config.clone();
+        let cancel = cancel.clone();
+        async move {
+            homebrew_client::run(
+                &config,
+                &config.network.password,
+                profile.as_ref(),
+                dmrd_in_tx,
+                dmrd_out_rx,
+                voice_ctl_tx,
+                cancel,
+            )
+            .await?;
+            Ok(())
+        }
+    });
     // No-op branches park on cancel so they don't trip shutdown at
     // startup.
-    let subscriber_branch = async {
-        if let (Some(state), Some(path)) = (
-            subscribers_state.as_ref(),
-            config.peer.subscriber_file.as_deref(),
-        ) && !config.peer.subscriber_refresh_interval.is_zero()
-        {
-            subscriber_refresh(
-                state.clone(),
-                path.to_path_buf(),
-                config.peer.subscriber_refresh_interval,
-                cancel.clone(),
-            )
-            .await;
-        } else {
-            cancel.cancelled().await;
+    let subscriber = spawn_branch(&cancel, {
+        let refresh = subscribers_state
+            .zip(config.peer.subscriber_file.clone())
+            .filter(|_| !config.peer.subscriber_refresh_interval.is_zero());
+        let interval = config.peer.subscriber_refresh_interval;
+        let cancel = cancel.clone();
+        async move {
+            match refresh {
+                Some((state, path)) => subscriber_refresh(state, path, interval, cancel).await,
+                None => cancel.cancelled().await,
+            }
+            Ok(())
         }
-        cancel.cancel();
-        anyhow::Ok(())
-    };
-    let brandmeister_reconcile_branch = async {
-        if let Some(api_config) = config.brandmeister_api.as_ref()
-            && !api_config.reconcile_interval.is_zero()
-        {
-            brandmeister_provision::periodic_provision(
-                config.peer.dmr_id,
-                api_config.clone(),
-                api_config.reconcile_interval,
-                cancel.clone(),
-            )
-            .await;
-        } else {
-            cancel.cancelled().await;
+    });
+    let brandmeister_reconcile = spawn_branch(&cancel, {
+        let api_config = config
+            .brandmeister_api
+            .clone()
+            .filter(|api| !api.reconcile_interval.is_zero());
+        let dmr_id = config.peer.dmr_id;
+        let cancel = cancel.clone();
+        async move {
+            match api_config {
+                Some(api) => {
+                    let interval = api.reconcile_interval;
+                    brandmeister_provision::periodic_provision(dmr_id, api, interval, cancel).await;
+                }
+                None => cancel.cancelled().await,
+            }
+            Ok(())
         }
-        cancel.cancel();
-        anyhow::Ok(())
-    };
-    let stats_consumer_branch = {
+    });
+    let stats_consumer = spawn_branch(&cancel, {
         let stats_state = stats_state.clone();
         let min = config.stats.min_call_log_duration;
         async move {
             stats::consume_events(stats_state, stats_rx, min).await;
-            anyhow::Ok(())
+            Ok(())
         }
-    };
-    let heartbeat_branch = {
+    });
+    let heartbeat = spawn_branch(&cancel, {
         let stats_state = stats_state.clone();
         let interval = config.stats.heartbeat_interval;
         let skip_idle = config.stats.skip_idle_heartbeat;
         let cancel = cancel.clone();
         async move {
             stats::heartbeat_task(stats_state, interval, skip_idle, cancel).await;
-            anyhow::Ok(())
+            Ok(())
         }
-    };
-    let summary_branch = {
-        let stats_state = stats_state.clone();
+    });
+    let summary = spawn_branch(&cancel, {
         let interval = config.stats.summary_interval;
         let cancel = cancel.clone();
         async move {
             stats::summary_task(stats_state, interval, cancel).await;
-            anyhow::Ok(())
+            Ok(())
         }
-    };
-    // rx + tx must `async move` to take ownership of `socket` (or a
-    // clone) and the channel halves; cancel is cloned per branch so
-    // the outer `cancel` stays available for the non-move branches.
-    let socket_for_rx = socket.clone();
-    let cancel_for_rx = cancel.clone();
-    let rx = async move {
-        let r = usrp::rx_task(
-            socket_for_rx,
+    });
+    let rx = spawn_branch(
+        &cancel,
+        usrp::rx_task(
+            socket.clone(),
             audio_in_tx,
             Some(stats_tx_for_rx),
             remote_addr,
             byte_swap,
             fm_to_dmr_agc,
             fm_to_dmr_limiter,
-            cancel_for_rx.clone(),
-        )
-        .await;
-        cancel_for_rx.cancel();
-        r
-    };
-    let tg = config.dmr.talkgroup.as_u32();
-    let pcm_record_dir = config.diagnostics.pcm_record_dir.clone();
-    let cancel_for_tx = cancel.clone();
-    let tx = async move {
-        let r = usrp::tx_task(
+            cancel.clone(),
+        ),
+    );
+    let tx = spawn_branch(
+        &cancel,
+        usrp::tx_task(
             socket,
             audio_out_rx,
             metadata_rx,
             remote_addr,
-            tg,
+            config.dmr.talkgroup.as_u32(),
             byte_swap,
             dmr_to_fm_agc,
             dmr_to_fm_limiter,
-            pcm_record_dir,
-            cancel_for_tx.clone(),
-        )
-        .await;
-        cancel_for_tx.cancel();
-        r
-    };
-    let (
-        r_rx,
-        r_tx,
-        r_homebrew,
-        r_voice,
-        r_subscriber,
-        r_brandmeister,
-        r_stats,
-        r_heartbeat,
-        r_summary,
-    ) = tokio::join!(
+            config.diagnostics.pcm_record_dir.clone(),
+            cancel.clone(),
+        ),
+    );
+    join_branches(vec![
         rx,
         tx,
         homebrew,
         voice,
-        subscriber_branch,
-        brandmeister_reconcile_branch,
-        stats_consumer_branch,
-        heartbeat_branch,
-        summary_branch,
-    );
-    if let Some(e) = [
-        r_rx,
-        r_tx,
-        r_homebrew,
-        r_voice,
-        r_subscriber,
-        r_brandmeister,
-        r_stats,
-        r_heartbeat,
-        r_summary,
-    ]
-    .into_iter()
-    .find_map(Result::err)
-    {
-        return Err(e);
-    }
+        subscriber,
+        brandmeister_reconcile,
+        stats_consumer,
+        heartbeat,
+        summary,
+    ])
+    .await?;
 
     info!("shutdown complete");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::join_branches;
+    use super::spawn_branch;
+
+    #[tokio::test]
+    async fn branch_error_cancels_siblings_and_reports_first_in_order() {
+        let cancel = CancellationToken::new();
+        let parked = spawn_branch(&cancel, {
+            let cancel = cancel.clone();
+            async move {
+                cancel.cancelled().await;
+                anyhow::bail!("first")
+            }
+        });
+        let failing = spawn_branch(&cancel, async { anyhow::bail!("second") });
+        let err = join_branches(vec![parked, failing]).await.unwrap_err();
+        assert_eq!(err.to_string(), "first");
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn branch_panic_reraised_after_siblings_drain() {
+        let cancel = CancellationToken::new();
+        let drained = Arc::new(AtomicBool::new(false));
+        let panicking = spawn_branch(&cancel, async { panic!("boom") });
+        let sibling = spawn_branch(&cancel, {
+            let cancel = cancel.clone();
+            let drained = drained.clone();
+            async move {
+                cancel.cancelled().await;
+                drained.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        let joined = tokio::spawn(join_branches(vec![panicking, sibling])).await;
+        assert!(joined.unwrap_err().is_panic());
+        assert!(drained.load(Ordering::SeqCst));
+    }
 }
