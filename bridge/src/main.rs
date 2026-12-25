@@ -53,8 +53,6 @@ const SHUTDOWN_DRAIN_MARGIN: Duration = Duration::from_millis(500);
 const SHUTDOWN_DRAIN: Duration = CODEC_SHUTDOWN_BUDGET.saturating_add(SHUTDOWN_DRAIN_MARGIN);
 
 use crate::cli::Args;
-use crate::config::Network;
-use crate::network::brandmeister::Brandmeister;
 use dmr_events::CallsignLookup;
 use dmr_subscriber::Subscribers;
 
@@ -67,12 +65,6 @@ const EX_FAILURE: u8 = 1;
 
 const PASSWORD_ENV: &str = "BRANDMEISTER_PASSWORD";
 const API_KEY_ENV: &str = "BRANDMEISTER_API_KEY";
-
-fn make_profile(profile: &Network) -> Box<dyn network::NetworkProfile> {
-    match profile {
-        Network::Brandmeister => Box::new(Brandmeister),
-    }
-}
 
 /// Resolve a `host:port` string (literal IP or hostname) to the
 /// first `SocketAddr` returned by the OS resolver.  Mirrors the
@@ -394,7 +386,6 @@ async fn async_main() -> anyhow::Result<()> {
     let stats_tx_for_homebrew = stats_tx.clone();
     let stats_state = Arc::new(stats::Stats::new());
 
-    let profile = make_profile(&config.network.profile);
     // Opening is blocking (DNS, serial, model load).  Pay JIT init
     // now rather than inside the first call, where it delays the
     // first frame; warm-up must follow open: neural model load has to
@@ -473,7 +464,6 @@ async fn async_main() -> anyhow::Result<()> {
             homebrew_client::run(
                 &config,
                 &config.network.password,
-                profile.as_ref(),
                 homebrew_client::InboundDmrd::new(dmrd_in_tx, Some(stats_tx_for_homebrew)),
                 dmrd_out_rx,
                 voice_ctl_tx,
