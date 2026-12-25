@@ -88,31 +88,44 @@ impl<const N: usize> PcmStage for BiquadCascade<N> {
     }
 }
 
-/// 3-section voice-band filter for the FM->DMR pre-encode path:
-/// 4th-order Butterworth high-pass at 250 Hz cascaded with a 2nd-order
-/// Butterworth low-pass at 3000 Hz, sample rate 8000 Hz.
+/// 5-section voice-band filter for the FM->DMR pre-encode path, sample
+/// rate 8000 Hz:
 ///
-/// To regenerate (scipy):
+/// - High-pass: 6th-order elliptic, passband edge 300 Hz, 0.2 dB
+///   passband ripple, 40 dB minimum stopband attenuation.  The
+///   stopband edge lands at ~257 Hz, so the whole CTCSS band
+///   (67.0-254.1 Hz) is down >= 40 dB while voice from 300 Hz up is
+///   within 0.2 dB.  Group delay peaks at ~15 ms just above 300 Hz
+///   (~0.2 ms at 1 kHz).
+/// - Low-pass: 4th-order Butterworth at 3600 Hz: -0.35 dB at 3400 Hz
+///   (top of the AMBE+2 speech band), -3 dB at 3600 Hz, -25 dB at
+///   3800 Hz; bilinear zeros at Nyquist.
+///
+/// To regenerate (scipy; coefficients printed as shortest-round-trip
+/// f32):
 /// ```python
-/// from scipy.signal import butter, tf2sos
-/// hp = butter(4, 250, btype='high', fs=8000, output='sos')
-/// lp = butter(2, 3000, btype='low',  fs=8000, output='sos')
-/// sos = np.vstack([hp, lp])  # rows: b0 b1 b2 a0 a1 a2
+/// import numpy as np
+/// from scipy.signal import butter, ellip
+/// hp = ellip(6, 0.2, 40, 300, btype='high', fs=8000, output='sos')
+/// lp = butter(4, 3600, btype='low', fs=8000, output='sos')
+/// sos = np.vstack([hp, lp]).astype(np.float32)  # rows: b0 b1 b2 a0 a1 a2
 /// ```
 ///
 // [TODO] @charlieh0tel: add a narrow CTCSS-PL notch (single biquad,
 // Q ~= 12) keyed on the operator's PL frequency.  Targets the PL
 // carrier without disturbing the voice band -- a less invasive
 // alternative to the HP/LP shaping above.
-#[expect(
-    clippy::excessive_precision,
-    reason = "coefficients copied verbatim from scipy output, kept as fixed-precision decimals for direct comparison"
-)]
-pub fn pre_encode_voice_8khz() -> BiquadCascade<3> {
+pub fn pre_encode_voice_8khz() -> BiquadCascade<5> {
     BiquadCascade::new([
-        Biquad::new(0.773347, -1.546694, 0.773347, 1.000000, -1.662010, 0.694571),
-        Biquad::new(1.000000, -2.000000, 1.000000, 1.000000, -1.825298, 0.861057),
-        Biquad::new(0.569036, 1.138071, 0.569036, 1.000000, 0.942809, 0.333333),
+        Biquad::new(
+            0.68836075, -1.3734243, 0.68836075, 1.0, -1.4677655, 0.5736614,
+        ),
+        Biquad::new(1.0, -1.9731551, 1.0, 1.0, -1.8319447, 0.89443165),
+        Biquad::new(1.0, -1.9607767, 1.0, 1.0, -1.927555, 0.9800219),
+        Biquad::new(
+            0.66201586, 1.3240317, 0.66201586, 1.0, 1.4796742, 0.55582154,
+        ),
+        Biquad::new(1.0, 2.0, 1.0, 1.0, 1.7009643, 0.7884997),
     ])
 }
 
@@ -160,42 +173,57 @@ mod tests {
         assert_eq!(buf[1], i16::MIN);
     }
 
-    #[test]
-    fn pre_encode_voice_band_response() {
-        // Drive a steady sine through the cascade for a few hundred
-        // ms, measure RMS of the settled tail vs. input amplitude:
-        //   100 Hz   -- well below HP cutoff: deep attenuation
-        //   1000 Hz  -- mid-band: passes
-        //   3800 Hz  -- above LP cutoff (close to Nyquist): attenuated
-        let fs = 8000.0;
-        let n = 4000;
+    const SAMPLE_RATE_HZ: f32 = 8000.0;
+
+    /// Gain in dB of `pre_encode_voice_8khz` for a steady sine at
+    /// `freq`: output RMS over input RMS, both over the last second of
+    /// a 2 s run (the first second lets the high-pass ring-down settle).
+    fn pre_encode_gain_db(freq: f32) -> f32 {
+        let n = 2 * SAMPLE_RATE_HZ as usize;
         let amplitude = 0.5;
-        let rms = |xs: &[f32]| {
-            let mss = xs.iter().map(|&v| v * v).sum::<f32>() / xs.len() as f32;
-            mss.sqrt()
-        };
-        let measure = |freq: f32| {
-            let mut f = pre_encode_voice_8khz();
-            let mut tail = Vec::with_capacity(n / 2);
-            for i in 0..n {
-                let t = i as f32 / fs;
+        let mut f = pre_encode_voice_8khz();
+        let (sum_in, sum_out) = (0..n)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE_HZ;
                 let x = amplitude * (std::f32::consts::TAU * freq * t).sin();
-                let y = f.process(x);
-                if i >= n / 2 {
-                    tail.push(y);
-                }
-            }
-            rms(&tail) / amplitude
-        };
-        let r_100 = measure(100.0);
-        let r_1000 = measure(1000.0);
-        let r_3800 = measure(3800.0);
-        assert!(r_100 < 0.05, "100Hz ratio {r_100} not <0.05");
-        assert!(r_1000 > 0.5, "1kHz ratio {r_1000} not >0.5");
-        // Measured ~0.026 (-32 dB).  Bound at 0.05 (-26 dB) gives ~2x
-        // slack so coefficient retuning has room without weakening
-        // the LP into voice band.
-        assert!(r_3800 < 0.05, "3800Hz ratio {r_3800} not <0.05");
+                (i, x, f.process(x))
+            })
+            .filter(|&(i, _, _)| i >= n / 2)
+            .fold((0.0_f64, 0.0_f64), |(si, so), (_, x, y)| {
+                (si + f64::from(x * x), so + f64::from(y * y))
+            });
+        (10.0 * (sum_out / sum_in).log10()) as f32
+    }
+
+    #[test]
+    fn pre_encode_rejects_ctcss_band() {
+        // Spread of standard CTCSS tones, lowest (67.0) to highest (254.1).
+        // Design floor is 40 dB; 2 dB slack for f32 and measurement.
+        const MIN_REJECTION_DB: f32 = 38.0;
+        for freq in [67.0, 100.0, 151.4, 203.5, 254.1] {
+            let g = pre_encode_gain_db(freq);
+            assert!(g < -MIN_REJECTION_DB, "{freq} Hz gain {g:.1} dB");
+        }
+    }
+
+    #[test]
+    fn pre_encode_passes_speech_band() {
+        // (freq Hz, max droop dB).  Design: 0.2 dB HP ripple from
+        // 300 Hz; LP -0.35 dB at 3400 Hz.
+        for (freq, max_droop_db) in [(300.0, 0.5), (1000.0, 0.5), (3000.0, 0.5), (3400.0, 1.0)] {
+            let g = pre_encode_gain_db(freq);
+            assert!(
+                g > -max_droop_db && g < max_droop_db,
+                "{freq} Hz gain {g:.2} dB outside +/-{max_droop_db} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_encode_rolls_off_near_nyquist() {
+        // Design -25 dB at 3800 Hz.
+        let g = pre_encode_gain_db(3800.0);
+        assert!(g < -20.0, "3800 Hz gain {g:.1} dB not < -20 dB");
     }
 
     /// Long-run stability: feed a steady tone for a million samples
@@ -205,7 +233,7 @@ mod tests {
     #[test]
     fn pre_encode_long_run_stays_bounded() {
         let mut f = pre_encode_voice_8khz();
-        let fs = 8000.0_f32;
+        let fs = SAMPLE_RATE_HZ;
         let freq = 1000.0_f32;
         let amp = 0.5_f32;
         let n = 1_000_000;
@@ -217,8 +245,8 @@ mod tests {
             assert!(y.is_finite(), "non-finite output at sample {i}: {y}");
             peak = peak.max(y.abs());
         }
-        // Filter gain at 1 kHz is ~0.7 (passband, slight rolloff);
-        // peak well under 1.0 confirms no slow drift.
-        assert!(peak < 1.0, "peak {peak} suspiciously large");
+        // Passband gain at 1 kHz is ~0 dB, so the peak should track the
+        // input amplitude; the start-up transient overshoots ~14%.
+        assert!(peak < 1.25 * amp, "peak {peak} suspiciously large");
     }
 }

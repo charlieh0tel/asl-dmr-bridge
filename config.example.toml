@@ -214,8 +214,9 @@ keepalive_missed_limit = 3
 # summary_interval = "12h"          # default
 
 
-# FM->DMR voice-band filter (HP4 @ 250 Hz + LP2 @ 3000 Hz), run in
-# the audio chain after [gain] and before AGC (strips CTCSS / DC).
+# FM->DMR voice-band filter (elliptic HP6, >= 40 dB down over the
+# 67-254.1 Hz CTCSS band, flat from 300 Hz; Butterworth LP4 @ 3600 Hz),
+# run in the audio chain after [gain] and before AGC (strips CTCSS / DC).
 [encode_filter]
 # enabled = false               # default
 
