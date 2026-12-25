@@ -4,12 +4,16 @@ use super::outbound::Outbound;
 use super::ptt::PttMachine;
 use super::ptt::PttState;
 use super::ptt::STREAM_LOCK;
+use super::ptt::SUPERFRAME_BURSTS;
 use super::ptt::TX_HEADERS;
 use super::*;
+use crate::bptc::build_voice_lc_body;
 use crate::dmrd::DataType;
 use crate::dmrd::PACKET_SIZE;
 use crate::dmrd::VoiceSeq;
+use crate::embedded_lc::build_fragments;
 use crate::frame::extract_ambe;
+use crate::talker_alias::encode_talker_alias_lcs;
 use ambe::Decoder;
 use ambe::Encoder;
 use dmr_events::CallDirection;
@@ -649,8 +653,7 @@ fn make_machine_with_callsign(callsign: &str) -> TestMachine {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_with_short_callsign_includes_ta_in_rotation() {
     // Configured callsign fits TA Header (<=7 ASCII chars), so
-    // lc_rotation is [voice_lc, ta_header] and superframes
-    // alternate.
+    // lc_rotation is [voice_lc, ta_header].
     let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine_with_callsign("N0CALL");
     m.on_audio(&voice_audio()).await;
     let PttState::Tx(tx) = &m.state else {
@@ -673,14 +676,71 @@ async fn tx_with_empty_callsign_omits_ta() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_with_long_callsign_includes_ta_blocks() {
-    // 15-char alias -> header + 1 block -> rotation = voice + 2 TA = 3.
+    // 15-char alias -> header + 1 block -> rotation = V, H, V, B1.
     let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) =
         make_machine_with_callsign("N0CALL Operator");
     m.on_audio(&voice_audio()).await;
     let PttState::Tx(tx) = &m.state else {
         unreachable!()
     };
-    assert_eq!(tx.lc_rotation.len(), 3, "voice + header + 1 block expected");
+    assert_eq!(tx.lc_rotation.len(), 4, "V, H, V, B1 expected");
+}
+
+/// Longest alias (header + 3 blocks): the voice LC interleaves with
+/// each TA LC in turn, V, H, V, B1, V, B2, V, B3.
+const MAX_ALIAS: &str = "N0CALL Operator N0CALL Operator";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_lc_rotation_interleaves_voice_with_each_ta_lc() {
+    let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine_with_callsign(MAX_ALIAS);
+    m.on_audio(&voice_audio()).await;
+    let PttState::Tx(tx) = &m.state else {
+        unreachable!()
+    };
+    let cfg = test_voice_config();
+    let voice = build_fragments(&build_voice_lc_body(cfg.destination, cfg.src_id));
+    let ta = encode_talker_alias_lcs(MAX_ALIAS);
+    assert_eq!(ta.len(), 4, "header + 3 blocks");
+    let expected: Vec<_> = ta
+        .iter()
+        .flat_map(|bits| [voice, build_fragments(bits)])
+        .collect();
+    assert_eq!(tx.lc_rotation, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_voice_lc_airs_every_other_superframe() {
+    // On the wire: the embedded LC in bursts B-E repeats the voice LC
+    // on even superframes; odd ones carry four distinct TA LCs.
+    let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine_with_callsign(MAX_ALIAS);
+    let rotation = 2 * encode_talker_alias_lcs(MAX_ALIAS).len();
+    let superframe_pcm = FRAMES_PER_BURST * usize::try_from(SUPERFRAME_BURSTS).unwrap();
+    let mut embedded: Vec<Vec<[u8; 6]>> = Vec::new();
+    for _ in 0..rotation {
+        for _ in 0..superframe_pcm {
+            m.on_audio(&voice_audio()).await;
+        }
+        // Drain per superframe to stay within the voice budget.
+        let superframe = std::iter::from_fn(|| next_packet(&mut dmrd_out_rx))
+            .map(|pkt| Dmrd::parse(&pkt).unwrap())
+            .filter(|d| {
+                matches!(
+                    d.burst,
+                    Burst::Voice(VoiceSeq::B | VoiceSeq::C | VoiceSeq::D | VoiceSeq::E)
+                )
+            })
+            .map(|d| super::super::frame::extract_sync_section(&d.dmr_data))
+            .collect();
+        embedded.push(superframe);
+    }
+    let (voice, ta): (Vec<_>, Vec<_>) = embedded.iter().enumerate().partition(|(i, _)| i % 2 == 0);
+    assert!(voice.iter().all(|(_, e)| *e == voice[0].1));
+    for (i, (_, a)) in ta.iter().enumerate() {
+        assert_ne!(*a, voice[0].1, "TA superframe carries voice LC");
+        for (_, b) in &ta[i + 1..] {
+            assert_ne!(a, b, "TA LCs repeat");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
