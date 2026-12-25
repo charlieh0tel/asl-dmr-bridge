@@ -76,7 +76,7 @@ fn describe_control(buf: &[u8]) -> Option<String> {
 fn make_backend(args: &Args) -> Result<Box<dyn Backend>> {
     match args.backend {
         #[cfg(feature = "thumbdv")]
-        cli::Backend::ThumbDV => {
+        cli::Backend::Thumbdv => {
             let serial = args
                 .serial
                 .as_deref()
@@ -86,7 +86,7 @@ fn make_backend(args: &Args) -> Result<Box<dyn Backend>> {
             Ok(Box::new(b))
         }
         #[cfg(not(feature = "thumbdv"))]
-        cli::Backend::ThumbDV => {
+        cli::Backend::Thumbdv => {
             anyhow::bail!("thumbdv backend not compiled (build with --features thumbdv)")
         }
         #[cfg(feature = "dynarmic")]
