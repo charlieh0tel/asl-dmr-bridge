@@ -129,7 +129,8 @@ pub(crate) struct Config {
     /// Section absent = all diagnostics off.
     #[serde(default)]
     pub(crate) diagnostics: DiagnosticsConfig,
-    /// FM->DMR voice-band filter (HP4 @ 250 Hz + LP2 @ 3000 Hz), run
+    /// FM->DMR voice-band filter (`dsp::biquad::pre_encode_voice_8khz`:
+    /// elliptic HP6 rejecting CTCSS + Butterworth LP4 @ 3600 Hz), run
     /// in the audio chain after the static trim and before AGC.
     /// Default off; set `enabled = true` to activate.
     #[serde(default)]

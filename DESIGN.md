@@ -206,8 +206,10 @@ encoder) and `tx_task` (DMR->FM, after the decoder).  Stages, in
 order, each left out when disabled:
 
 1. Static trim, `[gain].*_db`.
-2. FM->DMR only: voice-band HP4 @ 250 Hz + LP2 @ 3 kHz
-   (`[encode_filter]`).
+2. FM->DMR only: voice-band filter (`[encode_filter]`): elliptic HP6
+   (300 Hz passband edge, 0.2 dB ripple, >= 40 dB down across the
+   67.0-254.1 Hz CTCSS band) + Butterworth LP4 @ 3.6 kHz (-0.35 dB at
+   3.4 kHz).
 3. AGC, `[agc.*]`: peak envelope follower cascaded with a gain
    smoother, each with its own attack/release; gain frozen while a
    ~2 ms short-term RMS is under `noise_gate_dbfs` (3 dB hysteresis).
