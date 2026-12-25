@@ -95,6 +95,11 @@ const SUPERFRAME_BURSTS: u32 = 6;
 /// that a call whose terminator was lost yields quickly.
 pub(super) const STREAM_LOCK: Duration = BURST_INTERVAL.saturating_mul(SUPERFRAME_BURSTS);
 
+/// Voice LC headers sent at TX start, so one lost UDP packet still
+/// leaves the receiver a header.  BrandMeister sends 3 per call, as
+/// MMDVMHost does on duplex RF (`NO_HEADERS_DUPLEX`).
+pub(super) const TX_HEADERS: usize = 3;
+
 /// How long packets of an RX stream that ended normally (terminator
 /// or takeover) are dropped, so voice reordered behind its terminator
 /// cannot re-key FM as a phantom call.
@@ -1160,8 +1165,10 @@ impl PttMachine {
                 self.config.destination,
                 self.config.slot,
             );
-            let hdr = self.build_tx_lc(&mut tx, VoiceLcKind::Header);
-            self.send_control_dmrd(hdr, "tx_header");
+            for _ in 0..TX_HEADERS {
+                let hdr = self.build_tx_lc(&mut tx, VoiceLcKind::Header);
+                self.send_control_dmrd(hdr, "tx_header");
+            }
             tx.pcm_buf.push(audio);
             self.state = PttState::Tx(tx);
             return;

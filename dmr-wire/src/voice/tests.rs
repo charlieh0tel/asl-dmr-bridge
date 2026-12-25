@@ -4,6 +4,7 @@ use super::outbound::Outbound;
 use super::ptt::PttMachine;
 use super::ptt::PttState;
 use super::ptt::STREAM_LOCK;
+use super::ptt::TX_HEADERS;
 use super::*;
 use crate::dmrd::DataType;
 use crate::dmrd::PACKET_SIZE;
@@ -112,16 +113,15 @@ fn next_packet(rx: &mut DmrdOutReceiver) -> Option<[u8; PACKET_SIZE]> {
     rx.try_recv().map(|out| *out.packet())
 }
 
-/// Assert `out` is one complete TX stream in wire order: control
-/// header, one or more voice bursts, control terminator, all on one
-/// stream_id.
+/// Assert `out` is one complete TX stream in wire order:
+/// `TX_HEADERS` control headers, one or more voice bursts, control
+/// terminator, all on one stream_id.
 fn assert_tx_stream_order(out: &[Outbound]) {
-    let [first, voice @ .., last] = out else {
-        panic!("expected header + terminator, got {} packets", out.len());
+    let (headers, rest) = out.split_at(TX_HEADERS.min(out.len()));
+    let [voice @ .., last] = rest else {
+        panic!("expected headers + terminator, got {} packets", out.len());
     };
-    assert!(matches!(first, Outbound::Control(_)), "first: {first:?}");
-    let hdr = Dmrd::parse(first.packet()).unwrap();
-    assert_eq!(hdr.burst, Burst::Data(DataType::VoiceLcHeader));
+    let hdr = assert_tx_headers(headers);
     assert!(!voice.is_empty(), "expected at least one voice burst");
     for v in voice {
         assert!(matches!(v, Outbound::Voice(_)), "mid-stream: {v:?}");
@@ -133,6 +133,36 @@ fn assert_tx_stream_order(out: &[Outbound]) {
     let term = Dmrd::parse(last.packet()).unwrap();
     assert_eq!(term.burst, Burst::Data(DataType::TerminatorWithLc));
     assert_eq!(term.stream_id, hdr.stream_id);
+}
+
+/// Assert `out` is exactly the `TX_HEADERS` control voice LC headers
+/// that start a TX call: one stream_id, consecutive DMRD seqs.
+/// Returns the first.
+fn assert_tx_headers(out: &[Outbound]) -> Dmrd {
+    assert_eq!(out.len(), TX_HEADERS, "header count");
+    let hdrs: Vec<Dmrd> = out
+        .iter()
+        .map(|o| {
+            assert!(matches!(o, Outbound::Control(_)), "header: {o:?}");
+            Dmrd::parse(o.packet()).unwrap()
+        })
+        .collect();
+    for h in &hdrs {
+        assert_eq!(h.burst, Burst::Data(DataType::VoiceLcHeader));
+        assert_eq!(h.stream_id, hdrs[0].stream_id);
+    }
+    for pair in hdrs.windows(2) {
+        assert_eq!(pair[1].seq, pair[0].seq.wrapping_add(1));
+    }
+    hdrs.into_iter().next().expect("TX_HEADERS > 0")
+}
+
+/// Pop the next `TX_HEADERS` packets and assert they start a TX call.
+fn next_tx_headers(rx: &mut DmrdOutReceiver) -> Dmrd {
+    let out: Vec<_> = std::iter::from_fn(|| rx.try_recv())
+        .take(TX_HEADERS)
+        .collect();
+    assert_tx_headers(&out)
 }
 
 fn tg91() -> Destination {
@@ -581,13 +611,15 @@ async fn rx_hang_blocks_tx() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tx_keyup_sends_header() {
+async fn tx_keyup_sends_headers() {
     let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_audio(&voice_audio()).await;
     assert!(matches!(m.state, PttState::Tx(_)));
-    let pkt = next_packet(&mut dmrd_out_rx).unwrap();
-    let dmrd = Dmrd::parse(&pkt).unwrap();
-    assert_eq!(dmrd.burst, Burst::Data(DataType::VoiceLcHeader));
+    next_tx_headers(&mut dmrd_out_rx);
+    assert!(
+        dmrd_out_rx.try_recv().is_none(),
+        "only headers before voice"
+    );
 }
 
 /// make_machine with a custom callsign so the TX-entry path
@@ -697,12 +729,7 @@ async fn tx_lc_rotation_alternates_across_superframes() {
     for _ in 0..36 {
         m.on_audio(&voice_audio()).await;
     }
-    assert!(matches!(
-        Dmrd::parse(&next_packet(&mut dmrd_out_rx).expect("expected header"))
-            .unwrap()
-            .burst,
-        Burst::Data(DataType::VoiceLcHeader)
-    ));
+    next_tx_headers(&mut dmrd_out_rx);
     let mut frag0: Vec<[u8; 4]> = Vec::new();
     while let Some(pkt) = next_packet(&mut dmrd_out_rx) {
         let dmrd = Dmrd::parse(&pkt).unwrap();
@@ -893,8 +920,12 @@ async fn tx_unkey_flushes_encoder_tail_before_terminator() {
     release_tail(&mut m).await;
     let out: Vec<_> = std::iter::from_fn(|| dmrd_out_rx.try_recv()).collect();
     assert_tx_stream_order(&out);
-    assert_eq!(out.len(), 4, "header + burst + tail burst + term");
-    let tail = Dmrd::parse(out[2].packet()).unwrap();
+    assert_eq!(
+        out.len(),
+        TX_HEADERS + 3,
+        "headers + burst + tail burst + term"
+    );
+    let tail = Dmrd::parse(out[TX_HEADERS + 1].packet()).unwrap();
     assert_eq!(
         extract_ambe(&tail.dmr_data),
         [TAIL_AMBE, *ambe::SILENCE_FRAME, *ambe::SILENCE_FRAME]
@@ -918,7 +949,11 @@ async fn tx_with_partial_burst() -> (PttMachine, DmrdOutReceiver) {
 fn assert_flush_precedes_terminator(mut rx: DmrdOutReceiver) {
     let out: Vec<_> = std::iter::from_fn(|| rx.try_recv()).collect();
     assert_tx_stream_order(&out);
-    assert_eq!(out.len(), 4, "header + full burst + flushed burst + term");
+    assert_eq!(
+        out.len(),
+        TX_HEADERS + 3,
+        "headers + full burst + flushed burst + term"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -967,8 +1002,8 @@ const TAIL_PACKETS: usize = 3;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_tail_paced_one_packet_per_burst_interval() {
     let (mut m, mut rx) = tx_in_tail().await;
-    // Header + the one full burst; the tail waits for its slots.
-    assert_eq!(std::iter::from_fn(|| rx.try_recv()).count(), 2);
+    // Headers + the one full burst; the tail waits for its slots.
+    assert_eq!(std::iter::from_fn(|| rx.try_recv()).count(), TX_HEADERS + 1);
     m.on_timeout().await;
     assert!(rx.try_recv().is_none(), "released before its slot");
     let mut released = Vec::new();
@@ -1000,14 +1035,10 @@ async fn tx_keyup_during_tail_releases_tail_then_starts_new_call() {
     };
     let new_stream = tx.stream_id;
     let out: Vec<_> = std::iter::from_fn(|| rx.try_recv()).collect();
-    let [old @ .., hdr] = &out[..] else {
-        panic!("no packets");
-    };
+    let (old, new) = out.split_at(out.len().saturating_sub(TX_HEADERS));
     assert_tx_stream_order(old);
-    assert_eq!(old.len(), 2 + TAIL_PACKETS);
-    let hdr = Dmrd::parse(hdr.packet()).unwrap();
-    assert_eq!(hdr.burst, Burst::Data(DataType::VoiceLcHeader));
-    assert_eq!(hdr.stream_id, new_stream);
+    assert_eq!(old.len(), TX_HEADERS + 1 + TAIL_PACKETS);
+    assert_eq!(assert_tx_headers(new).stream_id, new_stream);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1017,7 +1048,7 @@ async fn tx_shutdown_during_tail_releases_unpaced() {
     assert!(matches!(m.state, PttState::Idle));
     let out: Vec<_> = std::iter::from_fn(|| rx.try_recv()).collect();
     assert_tx_stream_order(&out);
-    assert_eq!(out.len(), 2 + TAIL_PACKETS);
+    assert_eq!(out.len(), TX_HEADERS + 1 + TAIL_PACKETS);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1147,7 +1178,10 @@ fn count_burst(pkts: &[Dmrd], burst: Burst) -> usize {
 async fn tx_timeout_locks_out_stuck_key() {
     let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
     let pkts = run_stuck_key_past_timeout(&mut m, &mut dmrd_out_rx).await;
-    assert_eq!(count_burst(&pkts, Burst::Data(DataType::VoiceLcHeader)), 1);
+    assert_eq!(
+        count_burst(&pkts, Burst::Data(DataType::VoiceLcHeader)),
+        TX_HEADERS
+    );
     assert_eq!(
         count_burst(&pkts, Burst::Data(DataType::TerminatorWithLc)),
         1
@@ -1166,8 +1200,7 @@ async fn tx_lockout_cleared_by_unkey() {
     );
     m.on_audio(&voice_audio()).await;
     assert!(matches!(m.state, PttState::Tx(_)));
-    let hdr = Dmrd::parse(dmrd_out_rx.try_recv().expect("expected header").packet()).unwrap();
-    assert_eq!(hdr.burst, Burst::Data(DataType::VoiceLcHeader));
+    next_tx_headers(&mut dmrd_out_rx);
 }
 
 /// Back-date a TX call's last keyed audio past `fm_idle_timeout`, as
@@ -1208,8 +1241,7 @@ async fn tx_lost_unkey_ends_after_fm_idle_without_lockout() {
     // The next over starts a fresh call.
     m.on_audio(&voice_audio()).await;
     assert!(matches!(m.state, PttState::Tx(_)));
-    let hdr = Dmrd::parse(dmrd_out_rx.try_recv().expect("expected header").packet()).unwrap();
-    assert_eq!(hdr.burst, Burst::Data(DataType::VoiceLcHeader));
+    next_tx_headers(&mut dmrd_out_rx);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1236,8 +1268,7 @@ async fn tx_lockout_cleared_by_fm_idle() {
     m.on_audio(&voice_audio()).await;
     assert!(m.tx_lockout.is_none());
     assert!(matches!(m.state, PttState::Tx(_)));
-    let hdr = Dmrd::parse(dmrd_out_rx.try_recv().expect("expected header").packet()).unwrap();
-    assert_eq!(hdr.burst, Burst::Data(DataType::VoiceLcHeader));
+    next_tx_headers(&mut dmrd_out_rx);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1255,8 +1286,7 @@ async fn tx_lockout_expires_after_max_while_keyed() {
     m.on_audio(&voice_audio()).await;
     assert!(m.tx_lockout.is_none());
     assert!(matches!(m.state, PttState::Tx(_)));
-    let hdr = Dmrd::parse(dmrd_out_rx.try_recv().expect("expected header").packet()).unwrap();
-    assert_eq!(hdr.burst, Burst::Data(DataType::VoiceLcHeader));
+    next_tx_headers(&mut dmrd_out_rx);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1719,15 +1749,14 @@ async fn integration_shutdown_in_tx_emits_terminator() {
 async fn tx_network_reset_drops_active_call() {
     let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_audio(&voice_audio()).await;
-    let hdr = Dmrd::parse(&next_packet(&mut dmrd_out_rx).unwrap()).unwrap();
+    let hdr = next_tx_headers(&mut dmrd_out_rx);
 
     m.on_audio(&voice_audio()).await;
     m.on_control(ControlEvent::NetworkReset).await;
     assert!(matches!(m.state, PttState::Idle));
 
     m.on_audio(&voice_audio()).await;
-    let restarted = Dmrd::parse(&next_packet(&mut dmrd_out_rx).unwrap()).unwrap();
-    assert_eq!(restarted.burst, Burst::Data(DataType::VoiceLcHeader));
+    let restarted = next_tx_headers(&mut dmrd_out_rx);
     assert_ne!(restarted.stream_id, hdr.stream_id);
 }
 
