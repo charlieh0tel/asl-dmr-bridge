@@ -1061,10 +1061,21 @@ keepalive_missed_limit = 3
         }
     }
 
+    /// The example selects thumbdv (other vocoder sections commented
+    /// out), so without that feature it is a load-time vocoder error.
     #[test]
     fn parse_shipped_example() {
         let text = include_str!("../../config.example.toml");
-        parse(text).expect("config.example.toml parses");
+        let result = parse(text);
+        if cfg!(feature = "thumbdv") {
+            let config = result.expect("config.example.toml parses");
+            assert!(matches!(
+                config.vocoder,
+                CodecSpec::Joint(ChipSpec::ThumbDv(_))
+            ));
+        } else {
+            assert!(matches!(result, Err(ConfigError::Vocoder(_))));
+        }
     }
 
     #[test]
@@ -1305,24 +1316,6 @@ weights_dir = "/models/weights"
         };
         assert_eq!(decoder.step, ambe::spec::NeuralStepSpec::Onnx);
         assert_eq!(decoder.sample_temperature, 0.0);
-    }
-
-    /// The shipped example's `[vocoder]` block (thumbdv, the other
-    /// sections commented out) still parses.
-    #[test]
-    fn config_example_vocoder_parses() {
-        let text = include_str!("../../config.example.toml");
-        let start = text.find("[vocoder]").expect("[vocoder] in example");
-        let end = text.find("[dmr]").expect("[dmr] in example");
-        let spec = parse_vocoder(&text[start..end]);
-        if cfg!(feature = "thumbdv") {
-            assert!(matches!(
-                spec.expect("example [vocoder] parses"),
-                CodecSpec::Joint(ChipSpec::ThumbDv(_))
-            ));
-        } else {
-            assert!(matches!(spec, Err(ConfigError::Vocoder(_))));
-        }
     }
 
     #[test]
