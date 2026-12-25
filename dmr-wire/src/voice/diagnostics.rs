@@ -16,6 +16,7 @@ use std::time::UNIX_EPOCH;
 
 use dmr_types::AmbeFrame;
 use dmr_types::PcmFrame;
+use dmr_types::StreamId;
 use dsp::levels::LevelAccumulator;
 use dsp::levels::fmt_dbfs;
 use pcm_utils::wav;
@@ -46,12 +47,12 @@ impl CallDiagnostics {
         }
     }
 
-    pub(crate) fn on_tx_start(&mut self, stream_id: u32) {
+    pub(crate) fn on_tx_start(&mut self, stream_id: StreamId) {
         self.tx_levels = LevelAccumulator::default();
         self.tx_recorder = wav::open_call_recorder(
             self.pcm_record_dir.as_deref(),
             "fm_to_dmr_encode_in",
-            stream_id,
+            stream_id.as_u32(),
         );
         self.tx_ambe_writer = open_ambe_writer(
             self.pcm_record_dir.as_deref(),
@@ -60,7 +61,7 @@ impl CallDiagnostics {
         );
     }
 
-    pub(crate) fn on_tx_end(&mut self, stream_id: u32) {
+    pub(crate) fn on_tx_end(&mut self, stream_id: StreamId) {
         log_call_levels("fm_to_dmr", "encode_in", stream_id, &self.tx_levels);
         // `Drop` finalizes the recorder and flushes the writer.
         self.tx_recorder = None;
@@ -68,12 +69,12 @@ impl CallDiagnostics {
         self.tx_levels = LevelAccumulator::default();
     }
 
-    pub(crate) fn on_rx_start(&mut self, stream_id: u32) {
+    pub(crate) fn on_rx_start(&mut self, stream_id: StreamId) {
         self.rx_levels = LevelAccumulator::default();
         self.rx_recorder = wav::open_call_recorder(
             self.pcm_record_dir.as_deref(),
             "dmr_to_fm_decode_out",
-            stream_id,
+            stream_id.as_u32(),
         );
         self.rx_ambe_writer = open_ambe_writer(
             self.pcm_record_dir.as_deref(),
@@ -82,7 +83,7 @@ impl CallDiagnostics {
         );
     }
 
-    pub(crate) fn on_rx_end(&mut self, stream_id: u32) {
+    pub(crate) fn on_rx_end(&mut self, stream_id: StreamId) {
         log_call_levels("dmr_to_fm", "decode_out", stream_id, &self.rx_levels);
         self.rx_recorder = None;
         self.rx_ambe_writer = None;
@@ -132,7 +133,11 @@ pub(crate) fn record_pcm(
     }
 }
 
-fn open_ambe_writer(dir: Option<&Path>, kind: &str, stream_id: u32) -> Option<BufWriter<File>> {
+fn open_ambe_writer(
+    dir: Option<&Path>,
+    kind: &str,
+    stream_id: StreamId,
+) -> Option<BufWriter<File>> {
     let dir = dir?;
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -148,7 +153,7 @@ fn open_ambe_writer(dir: Option<&Path>, kind: &str, stream_id: u32) -> Option<Bu
     }
 }
 
-fn log_call_levels(dir: &str, point: &str, stream_id: u32, levels: &LevelAccumulator) {
+fn log_call_levels(dir: &str, point: &str, stream_id: StreamId, levels: &LevelAccumulator) {
     let (peak, rms, voiced_rms) = levels.summary();
     info!(
         "call_levels dir={dir} point={point} stream_id={stream_id} \

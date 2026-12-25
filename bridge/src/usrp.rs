@@ -20,6 +20,7 @@ use tracing::warn;
 use dmr_events::CallDirection;
 use dmr_events::MetaEvent;
 use dmr_events::StatsEvent;
+use dmr_types::StreamId;
 use dmr_wire::audio::AudioFrame;
 use usrp_wire::Frame;
 use usrp_wire::FrameType;
@@ -208,7 +209,7 @@ pub(crate) async fn tx_task(
     // the FM peer).  Resets and emits a summary on each unkey.
     let mut agc_out_levels = LevelAccumulator::default();
     let mut agc_out_recorder: Option<WavRecorder> = None;
-    let mut current_dmr_stream_id: Option<u32> = None;
+    let mut current_dmr_stream_id: Option<StreamId> = None;
     let mut had_voice_in_call = false;
     // Set on cancel.  Until then (or until `rx` closes), keep sending
     // so voice_task's on_shutdown unkey reaches the FM peer.
@@ -308,7 +309,7 @@ pub(crate) async fn tx_task(
                             agc_out_recorder = pcm_utils::wav::open_call_recorder(
                                 pcm_record_dir.as_deref(),
                                 "dmr_to_fm_agc_out",
-                                audio.dmr_stream_id.unwrap_or(0),
+                                audio.dmr_stream_id.map_or(0, StreamId::as_u32),
                             );
                         }
                         agc_out_levels.add_frame(buf);
@@ -413,14 +414,14 @@ impl Pacer {
 fn finalize_agc_out_call(
     levels: &mut LevelAccumulator,
     recorder: &mut Option<WavRecorder>,
-    dmr_stream_id: &mut Option<u32>,
+    dmr_stream_id: &mut Option<StreamId>,
     had_voice: &mut bool,
     chain: &mut Chain,
 ) {
     if !*had_voice {
         return;
     }
-    let sid = dmr_stream_id.unwrap_or(0);
+    let sid = dmr_stream_id.map_or(0, StreamId::as_u32);
     let (peak, rms, voiced_rms) = levels.summary();
     info!(
         "call_levels dir=dmr_to_fm point=agc_out stream_id={sid} \
@@ -926,7 +927,7 @@ mod tests {
             call_type: dmr_wire::dmrd::CallType::Group,
             frame_type,
             dtype_vseq,
-            stream_id: 0x5150,
+            stream_id: StreamId::from(0x5150),
             dmr_data: [0u8; dmr_wire::dmrd::DMR_DATA_SIZE],
         }
     }

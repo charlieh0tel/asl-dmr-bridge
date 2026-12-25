@@ -22,6 +22,7 @@ use dmr_types::DmrId;
 use dmr_types::PCM_SAMPLES;
 use dmr_types::PcmFrame;
 use dmr_types::Slot;
+use dmr_types::StreamId;
 use dmr_types::SubscriberId;
 use dmr_types::Talkgroup;
 use tokio::sync::mpsc;
@@ -86,12 +87,12 @@ pub enum ControlEvent {
 /// something is off.
 fn check_voice_lc(pkt: &Dmrd) {
     let Some(lc) = decode_voice_lc_burst(&pkt.dmr_data, pkt.dtype_vseq) else {
-        warn!(stream_id = pkt.stream_id, "LC BPTC uncorrectable");
+        warn!(stream_id = %pkt.stream_id, "LC BPTC uncorrectable");
         return;
     };
     if lc.bptc_corrected_bits > 0 {
         debug!(
-            stream_id = pkt.stream_id,
+            stream_id = %pkt.stream_id,
             bptc_corrected_bits = lc.bptc_corrected_bits,
             "LC BPTC bits corrected"
         );
@@ -99,13 +100,13 @@ fn check_voice_lc(pkt: &Dmrd) {
     if lc.rs_syndromes != [0, 0, 0] {
         if lc.rs_corrected {
             debug!(
-                stream_id = pkt.stream_id,
+                stream_id = %pkt.stream_id,
                 rs_syndromes = ?lc.rs_syndromes,
                 "LC RS corrected single-byte error"
             );
         } else {
             warn!(
-                stream_id = pkt.stream_id,
+                stream_id = %pkt.stream_id,
                 rs_syndromes = ?lc.rs_syndromes,
                 "LC RS uncorrectable (>= 2 byte errors)"
             );
@@ -113,7 +114,7 @@ fn check_voice_lc(pkt: &Dmrd) {
     }
     if lc.src_id != pkt.src_id.as_u32() || lc.dst_id != pkt.dst_id {
         warn!(
-            stream_id = pkt.stream_id,
+            stream_id = %pkt.stream_id,
             lc_src = lc.src_id,
             lc_dst = lc.dst_id,
             hdr_src = pkt.src_id.as_u32(),
@@ -139,15 +140,15 @@ fn matches_config(pkt: &Dmrd, config: &VoiceConfig) -> bool {
 /// One `getrandom(2)` syscall per call-key-up; collision probability
 /// across overlapping streams is ~2^-32 which is fine for a stream
 /// disambiguator (Brandmeister also tolerates collisions).
-fn new_stream_id() -> u32 {
+fn new_stream_id() -> StreamId {
     let mut buf = [0u8; 4];
     getrandom::fill(&mut buf).expect("OS entropy source unavailable");
-    u32::from_ne_bytes(buf)
+    StreamId::from(u32::from_ne_bytes(buf))
 }
 
 // --- Audio frame builders ---
 
-fn make_voice_frame(audio: [i16; VOICE_SAMPLES], dmr_stream_id: u32) -> AudioFrame {
+fn make_voice_frame(audio: [i16; VOICE_SAMPLES], dmr_stream_id: StreamId) -> AudioFrame {
     AudioFrame {
         keyup: true,
         samples: Some(audio),
@@ -155,7 +156,7 @@ fn make_voice_frame(audio: [i16; VOICE_SAMPLES], dmr_stream_id: u32) -> AudioFra
     }
 }
 
-fn make_unkey_frame(dmr_stream_id: Option<u32>) -> AudioFrame {
+fn make_unkey_frame(dmr_stream_id: Option<StreamId>) -> AudioFrame {
     AudioFrame {
         keyup: false,
         samples: None,
@@ -168,7 +169,7 @@ fn make_unkey_frame(dmr_stream_id: Option<u32>) -> AudioFrame {
 fn build_dmrd(
     seq: u8,
     config: &VoiceConfig,
-    stream_id: u32,
+    stream_id: StreamId,
     frame_type: FrameType,
     dtype_vseq: u8,
     dmr_data: [u8; DMR_DATA_SIZE],

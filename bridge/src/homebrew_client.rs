@@ -608,7 +608,7 @@ async fn keepalive_loop(
                             seq = pkt.seq,
                             src_id = pkt.src_id.as_u32(),
                             dst_id = pkt.dst_id,
-                            stream_id = pkt.stream_id,
+                            stream_id = %pkt.stream_id,
                             slot = ?pkt.slot,
                             frame_type = ?pkt.frame_type,
                             dtype_vseq = pkt.dtype_vseq,

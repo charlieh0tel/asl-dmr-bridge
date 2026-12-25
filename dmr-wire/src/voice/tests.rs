@@ -17,6 +17,7 @@ use dmr_types::ColorCode;
 use dmr_types::DmrId;
 use dmr_types::PCM_SAMPLES;
 use dmr_types::PcmFrame;
+use dmr_types::StreamId;
 use dmr_types::SubscriberId;
 use dmr_types::Talkgroup;
 use tokio::time::Instant;
@@ -199,7 +200,7 @@ fn voice_dmrd(stream_id: u32) -> Dmrd {
         call_type: CallType::Group,
         frame_type: FrameType::Voice,
         dtype_vseq: 0,
-        stream_id,
+        stream_id: StreamId::from(stream_id),
         dmr_data: [0u8; DMR_DATA_SIZE],
     }
 }
@@ -214,7 +215,7 @@ fn header_dmrd(stream_id: u32) -> Dmrd {
         call_type: CallType::Group,
         frame_type: FrameType::DataSync,
         dtype_vseq: DATA_TYPE_VOICE_HEADER,
-        stream_id,
+        stream_id: StreamId::from(stream_id),
         dmr_data: [0u8; DMR_DATA_SIZE],
     }
 }
@@ -229,7 +230,7 @@ fn terminator_dmrd(stream_id: u32) -> Dmrd {
         call_type: CallType::Group,
         frame_type: FrameType::DataSync,
         dtype_vseq: DATA_TYPE_VOICE_TERMINATOR,
-        stream_id,
+        stream_id: StreamId::from(stream_id),
         dmr_data: [0u8; DMR_DATA_SIZE],
     }
 }
@@ -315,7 +316,7 @@ fn matches_config_call_type_mismatch_rejects() {
 async fn rx_header_starts_rx() {
     let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0xAA)).await;
-    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0xAA));
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == StreamId::from(0xAA)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -541,7 +542,7 @@ async fn rx_stream_change_emits_unkey_for_prior_stream() {
     let (mut m, mut audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_dmrd(&voice_dmrd(0x111)).await;
     while let Ok(f) = audio_rx.try_recv() {
-        assert_eq!(f.dmr_stream_id, Some(0x111));
+        assert_eq!(f.dmr_stream_id, Some(StreamId::from(0x111)));
         assert!(f.keyup);
     }
     silence_active_rx(&mut m);
@@ -553,10 +554,10 @@ async fn rx_stream_change_emits_unkey_for_prior_stream() {
         !unkey.keyup,
         "first frame after stream change must be unkey"
     );
-    assert_eq!(unkey.dmr_stream_id, Some(0x111));
+    assert_eq!(unkey.dmr_stream_id, Some(StreamId::from(0x111)));
     let next = audio_rx.try_recv().expect("expected new-stream voice");
     assert!(next.keyup);
-    assert_eq!(next.dmr_stream_id, Some(0x222));
+    assert_eq!(next.dmr_stream_id, Some(StreamId::from(0x222)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -736,12 +737,12 @@ fn assert_tail_precedes_unkey(audio_rx: &mut mpsc::Receiver<AudioFrame>, stream_
     let frames: Vec<_> = std::iter::from_fn(|| audio_rx.try_recv().ok()).collect();
     let unkey = frames
         .iter()
-        .position(|f| !f.keyup && f.dmr_stream_id == Some(stream_id))
+        .position(|f| !f.keyup && f.dmr_stream_id == Some(StreamId::from(stream_id)))
         .expect("expected unkey");
     assert!(unkey >= TAIL_FRAMES, "tail missing before unkey");
     for f in &frames[unkey - TAIL_FRAMES..unkey] {
         assert!(f.keyup);
-        assert_eq!(f.dmr_stream_id, Some(stream_id));
+        assert_eq!(f.dmr_stream_id, Some(StreamId::from(stream_id)));
         let samples = f.samples.expect("tail frame carries PCM");
         assert!(samples.iter().all(|&s| s == TAIL_SAMPLE), "not tail PCM");
     }
@@ -804,7 +805,7 @@ async fn rx_new_stream_header_ends_old_call_first() {
     let _ = expect_call(&mut metadata_rx);
     // No silence needed: a header takes over a live stream at once.
     m.on_dmrd(&header_dmrd(0x32)).await;
-    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x32));
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == StreamId::from(0x32)));
     assert_tail_precedes_unkey(&mut audio_rx, 0x31);
     assert!(matches!(metadata_rx.try_recv(), Ok(MetaEvent::Clear)));
     assert_eq!(expect_call(&mut metadata_rx).dmr_id.as_u32(), 12345);
@@ -1027,7 +1028,7 @@ async fn network_reset_keeps_rx() {
     let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0x99)).await;
     m.on_control(ControlEvent::NetworkReset).await;
-    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x99));
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == StreamId::from(0x99)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1055,7 +1056,7 @@ async fn rx_during_hang_restarts_rx() {
     let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.state = PttState::RxHang(Instant::now() + Duration::from_secs(10));
     m.on_dmrd(&header_dmrd(0xFF)).await;
-    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0xFF));
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == StreamId::from(0xFF)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1336,7 +1337,7 @@ async fn rx_voice_for_different_stream_switches_stream_id() {
     let PttState::Rx(rx) = &m.state else {
         panic!("expected Rx, got something else");
     };
-    assert_eq!(rx.stream_id, 0xAAA2);
+    assert_eq!(rx.stream_id, StreamId::from(0xAAA2));
 }
 
 /// Count CallStart events drained from `stats_rx`.
@@ -1390,14 +1391,14 @@ async fn rx_interleaved_streams_do_not_thrash() {
         })
         .await;
     }
-    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x51));
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == StreamId::from(0x51)));
     assert_eq!(count_call_starts(&mut stats_rx), 1);
     let frames: Vec<_> = std::iter::from_fn(|| audio_rx.try_recv().ok()).collect();
     assert_eq!(frames.len(), FRAMES_PER_BURST * RX_BURSTS);
     assert!(
         frames
             .iter()
-            .all(|f| f.keyup && f.dmr_stream_id == Some(0x51))
+            .all(|f| f.keyup && f.dmr_stream_id == Some(StreamId::from(0x51)))
     );
 }
 
@@ -1406,10 +1407,10 @@ async fn rx_other_stream_takes_over_after_silence() {
     let (mut m, _audio_rx, mut stats_rx) = make_machine_with_stats();
     m.on_dmrd(&voice_dmrd(0x51)).await;
     m.on_dmrd(&voice_dmrd(0x52)).await;
-    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x51));
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == StreamId::from(0x51)));
     silence_active_rx(&mut m);
     m.on_dmrd(&voice_dmrd(0x52)).await;
-    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x52));
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == StreamId::from(0x52)));
     assert_eq!(count_call_starts(&mut stats_rx), 2);
 }
 
@@ -1419,10 +1420,10 @@ async fn rx_other_stream_header_takes_over_live_stream() {
     let (mut m, _audio_rx, mut stats_rx) = make_machine_with_stats();
     m.on_dmrd(&voice_dmrd(0x51)).await;
     m.on_dmrd(&header_dmrd(0x52)).await;
-    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x52));
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == StreamId::from(0x52)));
     m.on_dmrd(&voice_dmrd(0x51)).await;
     m.on_dmrd(&voice_dmrd(0x52)).await;
-    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x52));
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == StreamId::from(0x52)));
     assert_eq!(count_call_starts(&mut stats_rx), 2);
 }
 
@@ -1459,7 +1460,7 @@ async fn rx_new_stream_after_terminator_starts_call() {
     m.on_dmrd(&header_dmrd(0x61)).await;
     m.on_dmrd(&terminator_dmrd(0x61)).await;
     m.on_dmrd(&voice_dmrd(0x62)).await;
-    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0x62));
+    assert!(matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == StreamId::from(0x62)));
     assert_eq!(count_call_starts(&mut stats_rx), 2);
 }
 
@@ -1475,7 +1476,7 @@ async fn unkey_usrp_during_rx_does_not_drop_state() {
     assert!(matches!(m.state, PttState::Rx(_)));
     m.on_audio(&unkey_audio()).await;
     assert!(
-        matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0xBEEF),
+        matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == StreamId::from(0xBEEF)),
         "unkey USRP must not affect non-Tx state, got {:?}",
         std::mem::discriminant(&m.state)
     );
@@ -1497,7 +1498,7 @@ async fn terminator_for_other_stream_keeps_rx() {
     m.on_dmrd(&header_dmrd(0xAAA1)).await;
     m.on_dmrd(&terminator_dmrd(0xAAA2)).await;
     assert!(
-        matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == 0xAAA1),
+        matches!(m.state, PttState::Rx(ref rx) if rx.stream_id == StreamId::from(0xAAA1)),
         "terminator for other stream should not end Rx on current stream"
     );
 }

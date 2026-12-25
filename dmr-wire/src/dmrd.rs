@@ -18,6 +18,7 @@
 use dmr_types::DmrId;
 use dmr_types::InvalidValue;
 use dmr_types::Slot;
+use dmr_types::StreamId;
 use dmr_types::SubscriberId;
 
 const MAGIC: &[u8; 4] = b"DMRD";
@@ -87,7 +88,7 @@ pub struct Dmrd {
     pub call_type: CallType,
     pub frame_type: FrameType,
     pub dtype_vseq: u8,
-    pub stream_id: u32,
+    pub stream_id: StreamId,
     pub dmr_data: [u8; DMR_DATA_SIZE],
 }
 
@@ -121,7 +122,7 @@ impl Dmrd {
         flags |= self.dtype_vseq & FLAG_DTYPE_VSEQ_MASK;
         buf[15] = flags;
 
-        buf[16..20].copy_from_slice(&self.stream_id.to_be_bytes());
+        buf[16..20].copy_from_slice(&self.stream_id.as_u32().to_be_bytes());
         buf[HEADER_SIZE..].copy_from_slice(&self.dmr_data);
         buf
     }
@@ -150,11 +151,11 @@ impl Dmrd {
         ))
         .map_err(DmrdError::InvalidRepeaterId)?;
         let flags = buf[15];
-        let stream_id = u32::from_be_bytes(
+        let stream_id = StreamId::from(u32::from_be_bytes(
             buf[16..20]
                 .try_into()
                 .expect("buf len >= PACKET_SIZE checked above"),
-        );
+        ));
 
         let slot = if flags & FLAG_SLOT != 0 {
             Slot::Two
@@ -222,7 +223,7 @@ mod tests {
         assert_eq!(d.call_type, CallType::Group);
         assert_eq!(d.frame_type, FrameType::Voice);
         assert_eq!(d.dtype_vseq, 3);
-        assert_eq!(d.stream_id, 0xDEAD_BEEF);
+        assert_eq!(d.stream_id, StreamId::from(0xDEAD_BEEF));
         assert_eq!(d.dmr_data, [0xAA; DMR_DATA_SIZE]);
     }
 
@@ -290,7 +291,7 @@ mod tests {
             call_type: CallType::Unit,
             frame_type: FrameType::DataSync,
             dtype_vseq: 5,
-            stream_id: 0xDEAD_BEEF,
+            stream_id: StreamId::from(0xDEAD_BEEF),
             dmr_data: [0xBB; DMR_DATA_SIZE],
         };
         let buf = orig.serialize();
@@ -334,7 +335,7 @@ mod tests {
             call_type: CallType::Group,
             frame_type: FrameType::Voice,
             dtype_vseq: 0,
-            stream_id: 0,
+            stream_id: StreamId::from(0),
             dmr_data: [0; DMR_DATA_SIZE],
         };
         let _ = d.serialize();
