@@ -630,28 +630,9 @@ impl PttMachine {
 
     // --- TX burst builders ---
 
-    fn build_tx_header(&self, tx: &mut TxCall) -> [u8; PACKET_SIZE] {
-        let kind = VoiceLcKind::Header;
-        let lc = build_voice_lc(self.config.destination, self.config.src_id, kind);
-        let burst = build_data_burst(
-            &lc,
-            kind.data_type(),
-            self.config.color_code.value(),
-            &BS_DATA_SYNC,
-        );
-        let pkt = build_dmrd(
-            tx.dmrd_seq,
-            &self.config,
-            tx.stream_id,
-            Burst::Data(kind.data_type()),
-            burst,
-        );
-        tx.dmrd_seq = tx.dmrd_seq.wrapping_add(1);
-        pkt.serialize()
-    }
-
-    fn build_tx_terminator(&self, tx: &mut TxCall) -> [u8; PACKET_SIZE] {
-        let kind = VoiceLcKind::Terminator;
+    /// Build the call's voice LC header or terminator DMRD packet and
+    /// advance `tx`'s dmrd_seq.
+    fn build_tx_lc(&self, tx: &mut TxCall, kind: VoiceLcKind) -> [u8; PACKET_SIZE] {
         let lc = build_voice_lc(self.config.destination, self.config.src_id, kind);
         let burst = build_data_burst(
             &lc,
@@ -843,7 +824,7 @@ impl PttMachine {
         TxTail {
             stream_id: tx.stream_id,
             voice,
-            terminator: self.build_tx_terminator(&mut tx),
+            terminator: self.build_tx_lc(&mut tx, VoiceLcKind::Terminator),
             // Next burst slot after the last one queued, or now if
             // that slot has passed (e.g. FM-idle end).
             next_send: (tx.last_burst + BURST_INTERVAL).max(Instant::now()),
@@ -1180,7 +1161,7 @@ impl PttMachine {
                 self.config.destination,
                 self.config.slot,
             );
-            let hdr = self.build_tx_header(&mut tx);
+            let hdr = self.build_tx_lc(&mut tx, VoiceLcKind::Header);
             self.send_control_dmrd(hdr, "tx_header");
             tx.pcm_buf.push(audio);
             self.state = PttState::Tx(tx);
