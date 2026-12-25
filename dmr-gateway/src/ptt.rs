@@ -31,24 +31,16 @@ use tracing::info;
 use tracing::warn;
 
 use crate::audio::AudioFrame;
-use dmr_wire::bptc::VoiceLcKind;
-use dmr_wire::bptc::build_data_burst;
-use dmr_wire::bptc::build_voice_lc;
-use dmr_wire::bptc::build_voice_lc_body;
+use dmr_wire::burst::EmbeddedLc;
+use dmr_wire::burst::VoiceLcKind;
+use dmr_wire::burst::voice_ambe;
+use dmr_wire::burst::voice_burst;
+use dmr_wire::burst::voice_lc_burst;
 use dmr_wire::dmrd::Burst;
 use dmr_wire::dmrd::DataType;
 use dmr_wire::dmrd::Dmrd;
 use dmr_wire::dmrd::PACKET_SIZE;
 use dmr_wire::dmrd::VoiceSeq;
-use dmr_wire::embedded_lc::build_fragments;
-use dmr_wire::embedded_lc::lcss_for_fragment;
-use dmr_wire::frame::assemble_burst;
-use dmr_wire::frame::extract_ambe;
-use dmr_wire::sync::BS_DATA_SYNC;
-use dmr_wire::sync::BS_VOICE_SYNC;
-use dmr_wire::sync::build_emb_section;
-use dmr_wire::sync::build_null_emb;
-use dmr_wire::talker_alias;
 
 use crate::BURST_INTERVAL;
 use crate::ControlEvent;
@@ -155,14 +147,12 @@ pub(crate) struct TxCall {
     /// Headers waiting for their burst slots, and voice held behind
     /// them; handed to the call's `TxTail`.
     pub(crate) pacer: TxPacer,
-    /// Pre-encoded embedded-LC fragment sets cycled across
-    /// superframes.  Without a Talker Alias, one entry: the voice LC.
-    /// With one, the voice LC alternates with each TA LC in turn (V,
-    /// H, V, B1, V, B2, V, B3), so the voice LC, which late entry
-    /// needs, airs every other superframe however long the alias.
-    /// Each fragment-set has 4 entries for voice bursts B-E.  Burst F
-    /// uses LCSS=0 null EMB; burst A carries the sync pattern.
-    pub(crate) lc_rotation: Vec<[[u8; 4]; 4]>,
+    /// Embedded LCs cycled across superframes.  Without a Talker
+    /// Alias, one entry: the voice LC.  With one, the voice LC
+    /// alternates with each TA LC in turn (V, H, V, B1, V, B2, V, B3),
+    /// so the voice LC, which late entry needs, airs every other
+    /// superframe however long the alias.
+    pub(crate) lc_rotation: Vec<EmbeddedLc>,
     /// Counts completed superframes since TX start (each superframe
     /// = 6 voice bursts).  Indexes `lc_rotation` so the consumed LC
     /// alternates round-robin; advances when vseq wraps from F to A.
@@ -421,9 +411,7 @@ impl PttMachine {
         // outbound calls will silently emit no Talker Alias.  Warn at
         // construction so the operator notices instead of wondering
         // why their callsign never reaches the listener.
-        if !config.callsign.is_empty()
-            && talker_alias::encode_talker_alias_lcs(&config.callsign).is_empty()
-        {
+        if !config.callsign.is_empty() && EmbeddedLc::talker_alias(&config.callsign).is_empty() {
             warn!(
                 callsign = %config.callsign,
                 "TA disabled: callsign must be ASCII and <=31 chars",
@@ -740,12 +728,11 @@ impl PttMachine {
     /// Build the call's voice LC header or terminator DMRD packet and
     /// advance `tx`'s dmrd_seq.
     fn build_tx_lc(&self, tx: &mut TxCall, kind: VoiceLcKind) -> [u8; PACKET_SIZE] {
-        let lc = build_voice_lc(self.config.destination, self.config.src_id, kind);
-        let burst = build_data_burst(
-            &lc,
-            kind.data_type(),
-            self.config.color_code.value(),
-            &BS_DATA_SYNC,
+        let burst = voice_lc_burst(
+            self.config.destination,
+            self.config.src_id,
+            kind,
+            self.config.color_code,
         );
         let pkt = build_dmrd(
             tx.dmrd_seq,
@@ -789,32 +776,22 @@ impl PttMachine {
         Some((self.build_voice_burst(&ambe, tx), transcode_times))
     }
 
-    /// Wrap 3 channel-coded AMBE frames in a DMR voice burst with the
-    /// vseq-correct sync/EMB section, build the DMRD packet, and
-    /// advance `tx`'s vseq + dmrd_seq + superframe_idx.  Burst A
-    /// carries `BS_VOICE_SYNC`; bursts B-E carry embedded-LC fragments
-    /// 0..3 with LCSS 1/3/3/2 per ETSI TS 102 361-1; burst F carries
-    /// null EMB.
+    /// Wrap 3 channel-coded AMBE frames in the DMR voice burst for
+    /// `tx`'s vseq, carrying this superframe's embedded LC, build the
+    /// DMRD packet, and advance `tx`'s vseq + dmrd_seq +
+    /// superframe_idx.
     fn build_voice_burst(
         &self,
         ambe: &[AmbeFrame; FRAMES_PER_BURST],
         tx: &mut TxCall,
     ) -> [u8; PACKET_SIZE] {
-        let sync = match tx.vseq {
-            VoiceSeq::A => BS_VOICE_SYNC,
-            n @ (VoiceSeq::B | VoiceSeq::C | VoiceSeq::D | VoiceSeq::E) => {
-                // B carries fragment 0.
-                let fragment_idx = usize::from(n.index() - VoiceSeq::B.index());
-                let lc_idx = (tx.superframe_idx as usize) % tx.lc_rotation.len();
-                build_emb_section(
-                    self.config.color_code.value(),
-                    lcss_for_fragment(fragment_idx),
-                    &tx.lc_rotation[lc_idx][fragment_idx],
-                )
-            }
-            VoiceSeq::F => build_null_emb(self.config.color_code.value()),
-        };
-        let burst = assemble_burst(ambe, &sync);
+        let lc_idx = (tx.superframe_idx as usize) % tx.lc_rotation.len();
+        let burst = voice_burst(
+            ambe,
+            tx.vseq,
+            &tx.lc_rotation[lc_idx],
+            self.config.color_code,
+        );
         let kind = match tx.vseq {
             VoiceSeq::A => Burst::VoiceSync,
             n => Burst::Voice(n),
@@ -1096,7 +1073,7 @@ impl PttMachine {
                     );
                 }
 
-                let ambe_frames = extract_ambe(&pkt.dmr_data);
+                let ambe_frames = voice_ambe(&pkt.dmr_data);
                 for frame in &ambe_frames {
                     self.diag.record_rx_ambe(frame);
                 }
@@ -1239,22 +1216,14 @@ impl PttMachine {
         }
 
         if matches!(self.state, PttState::Idle) {
-            // Compute embedded LC fragments from the 72-bit LC body
-            // (PF+FLCO+FID+opts+dst+src, no RS parity -- embedded LCs
-            // carry a 5-bit CRC instead).
-            let lc_body = build_voice_lc_body(self.config.destination, self.config.src_id);
-            let voice_fragments = build_fragments(&lc_body);
-
+            let voice_lc = EmbeddedLc::voice(self.config.destination, self.config.src_id);
             // Voice LC first, so the receiving radio identifies the
             // call before the TA.
-            let ta_lcs = talker_alias::encode_talker_alias_lcs(&self.config.callsign);
+            let ta_lcs = EmbeddedLc::talker_alias(&self.config.callsign);
             let lc_rotation = if ta_lcs.is_empty() {
-                vec![voice_fragments]
+                vec![voice_lc]
             } else {
-                ta_lcs
-                    .iter()
-                    .flat_map(|ta_bits| [voice_fragments, build_fragments(ta_bits)])
-                    .collect()
+                ta_lcs.into_iter().flat_map(|ta| [voice_lc, ta]).collect()
             };
 
             let mut tx = TxCall {

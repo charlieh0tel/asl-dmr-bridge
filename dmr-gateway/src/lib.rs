@@ -36,8 +36,8 @@ use tracing::warn;
 
 use crate::audio::AudioFrame;
 use crate::audio::VOICE_SAMPLES;
-use dmr_wire::bptc::VoiceLcKind;
-use dmr_wire::bptc::decode_voice_lc_burst;
+use dmr_wire::burst::VoiceLcKind;
+use dmr_wire::burst::decode_voice_lc_burst;
 use dmr_wire::dmrd::Burst;
 use dmr_wire::dmrd::DMR_DATA_SIZE;
 use dmr_wire::dmrd::Dmrd;
