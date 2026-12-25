@@ -17,17 +17,16 @@ use ambe::spec::NeuralDecoderSpec;
 use ambe::spec::NeuralStep;
 use ambe::spec::ThumbDvSpec;
 
+use dmr_types::Callsign;
 use dmr_types::ColorCode;
 use dmr_types::Destination;
 use dmr_types::DmrId;
+use dmr_types::Frequency;
+use dmr_types::Latitude;
+use dmr_types::Longitude;
 use dmr_types::Slot;
 use dmr_types::SubscriberId;
 use dmr_types::Talkgroup;
-
-use crate::types::Callsign;
-use crate::types::Frequency;
-use crate::types::Latitude;
-use crate::types::Longitude;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConfigError {

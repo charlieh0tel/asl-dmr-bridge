@@ -47,6 +47,7 @@ pub mod dmrd;
 pub(crate) mod embedded_lc;
 pub(crate) mod fec;
 pub(crate) mod frame;
+pub mod homebrew;
 pub(crate) mod rs;
 pub(crate) mod sync;
 pub(crate) mod talker_alias;
