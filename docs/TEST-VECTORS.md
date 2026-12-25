@@ -153,26 +153,26 @@ through real mpsc channels, so the select-loop dispatch,
 codec-thread offload, cancel plumbing, and channel-close
 shutdown all run together.  Stub vocoder returns fixed PCM / AMBE.
 
-- `dmr_wire::voice::tests::integration_full_rx_call`: DMRD header +
+- `dmr_gateway::tests::integration_full_rx_call`: DMRD header +
   voice burst + terminator -> 3 USRP voice frames + 1 unkey.
-- `dmr_wire::voice::tests::integration_full_tx_call`: USRP keyup +
+- `dmr_gateway::tests::integration_full_tx_call`: USRP keyup +
   3 voice frames + unkey -> DMRD header + voice burst + terminator
   all sharing one stream_id.
-- `dmr_wire::voice::tests::integration_shutdown_in_rx_emits_unkey`:
+- `dmr_gateway::tests::integration_shutdown_in_rx_emits_unkey`:
   cancel from Rx state emits a final USRP unkey via on_shutdown.
-- `dmr_wire::voice::tests::integration_shutdown_in_tx_emits_terminator`:
+- `dmr_gateway::tests::integration_shutdown_in_tx_emits_terminator`:
   cancel from Tx state flushes any partial burst and emits a DMRD
   terminator.
-- `dmr_wire::voice::tests::integration_cancel_flushes_rx_tail_before_unkey`:
+- `dmr_gateway::tests::integration_cancel_flushes_rx_tail_before_unkey`:
   cancel from Rx plays out the decoder lookahead tail before the unkey.
-- `dmr_wire::voice::tests::cancel_flush_bounded_by_shutdown_drain`:
+- `dmr_gateway::tests::cancel_flush_bounded_by_shutdown_drain`:
   a flush stuck past `shutdown_drain` is abandoned; the unkey still
   goes out.
 - `usrp::tests::unkey_reaches_peer_when_codec_wedged_at_shutdown`:
   voice_task with a decoder flush wedged past the codec budget,
   feeding the real USRP tx_task whose drain is the codec budget plus
   `SHUTDOWN_DRAIN_MARGIN`; the unkey still reaches the FM peer.
-- `dmr_wire::voice::tests::blocking_decode_does_not_stall_runtime`:
+- `dmr_gateway::tests::blocking_decode_does_not_stall_runtime`:
   on a single-threaded runtime, a decoder that blocks its thread
   for 100 ms per frame does not stop other tasks from running.
 

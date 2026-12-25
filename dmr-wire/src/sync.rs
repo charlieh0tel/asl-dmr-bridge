@@ -13,10 +13,10 @@ use super::fec::qr_16_7_encode;
 ///
 /// Derived from DMRGateway BS_SOURCED_AUDIO_SYNC: extract the middle
 /// 48 bits from the 56-bit pattern (mask 0x0FFFFFFFFFFF0).
-pub const BS_VOICE_SYNC: [u8; 6] = [0x75, 0x5F, 0xD7, 0xDF, 0x75, 0xF7];
+pub(crate) const BS_VOICE_SYNC: [u8; 6] = [0x75, 0x5F, 0xD7, 0xDF, 0x75, 0xF7];
 
 /// 48-bit BS-sourced data SYNC pattern (for voice LC header/terminator).
-pub const BS_DATA_SYNC: [u8; 6] = [0xDF, 0xF5, 0x7D, 0x75, 0xDF, 0x5D];
+pub(crate) const BS_DATA_SYNC: [u8; 6] = [0xDF, 0xF5, 0x7D, 0x75, 0xDF, 0x5D];
 
 /// Build the 48-bit (6-byte) EMB + embedded signaling section for
 /// voice bursts B-F.
@@ -26,7 +26,7 @@ pub const BS_DATA_SYNC: [u8; 6] = [0xDF, 0xF5, 0x7D, 0x75, 0xDF, 0x5D];
 ///
 /// `embedded_lc` is the 32-bit LC fragment (4 bytes).  Use all zeros
 /// for null embedded LC.
-pub fn build_emb_section(color_code: u8, lcss: u8, embedded_lc: &[u8; 4]) -> [u8; 6] {
+pub(crate) fn build_emb_section(color_code: u8, lcss: u8, embedded_lc: &[u8; 4]) -> [u8; 6] {
     // 7 info bits: CC(4) | PI(1)=0 | LCSS(2)
     let info: u8 = ((color_code & 0x0F) << 3) | (lcss & 0x03);
     let codeword = qr_16_7_encode(info);
@@ -44,7 +44,7 @@ pub fn build_emb_section(color_code: u8, lcss: u8, embedded_lc: &[u8; 4]) -> [u8
 }
 
 /// Build a null EMB section (no embedded LC data).
-pub fn build_null_emb(color_code: u8) -> [u8; 6] {
+pub(crate) fn build_null_emb(color_code: u8) -> [u8; 6] {
     build_emb_section(color_code, 0, &[0; 4])
 }
 

@@ -22,13 +22,11 @@ use dmr_types::PcmFrame;
 use dmr_types::StreamId;
 use dmr_types::SubscriberId;
 use dmr_types::Talkgroup;
-use dmr_wire::bptc::build_voice_lc_body;
+use dmr_wire::burst::EmbeddedLc;
+use dmr_wire::burst::voice_ambe;
 use dmr_wire::dmrd::DataType;
 use dmr_wire::dmrd::PACKET_SIZE;
 use dmr_wire::dmrd::VoiceSeq;
-use dmr_wire::embedded_lc::build_fragments;
-use dmr_wire::frame::extract_ambe;
-use dmr_wire::talker_alias::encode_talker_alias_lcs;
 use tokio::time::Instant;
 
 struct StubVocoder;
@@ -701,24 +699,23 @@ async fn tx_lc_rotation_interleaves_voice_with_each_ta_lc() {
         unreachable!()
     };
     let cfg = test_voice_config();
-    let voice = build_fragments(&build_voice_lc_body(cfg.destination, cfg.src_id));
-    let ta = encode_talker_alias_lcs(MAX_ALIAS);
+    let voice = EmbeddedLc::voice(cfg.destination, cfg.src_id);
+    let ta = EmbeddedLc::talker_alias(MAX_ALIAS);
     assert_eq!(ta.len(), 4, "header + 3 blocks");
-    let expected: Vec<_> = ta
-        .iter()
-        .flat_map(|bits| [voice, build_fragments(bits)])
-        .collect();
+    let expected: Vec<_> = ta.into_iter().flat_map(|lc| [voice, lc]).collect();
     assert_eq!(tx.lc_rotation, expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_voice_lc_airs_every_other_superframe() {
     // On the wire: the embedded LC in bursts B-E repeats the voice LC
-    // on even superframes; odd ones carry four distinct TA LCs.
+    // on even superframes; odd ones carry four distinct TA LCs.  The
+    // stub encoder's AMBE never changes, so bursts B-E differ only in
+    // their embedded LC.
     let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine_with_callsign(MAX_ALIAS);
-    let rotation = 2 * encode_talker_alias_lcs(MAX_ALIAS).len();
+    let rotation = 2 * EmbeddedLc::talker_alias(MAX_ALIAS).len();
     let superframe_pcm = FRAMES_PER_BURST * usize::try_from(SUPERFRAME_BURSTS).unwrap();
-    let mut embedded: Vec<Vec<[u8; 6]>> = Vec::new();
+    let mut embedded: Vec<Vec<[u8; DMR_DATA_SIZE]>> = Vec::new();
     for _ in 0..rotation {
         feed_audio(&mut m, superframe_pcm).await;
         // Drain per superframe to stay within the voice budget.
@@ -730,7 +727,7 @@ async fn tx_voice_lc_airs_every_other_superframe() {
                     Burst::Voice(VoiceSeq::B | VoiceSeq::C | VoiceSeq::D | VoiceSeq::E)
                 )
             })
-            .map(|d| dmr_wire::frame::extract_sync_section(&d.dmr_data))
+            .map(|d| d.dmr_data)
             .collect();
         embedded.push(superframe);
     }
@@ -783,18 +780,18 @@ async fn tx_lc_rotation_alternates_across_superframes() {
     // between consecutive superframes.  A rotation that gets
     // stuck on index 0 would emit the voice LC every superframe
     // and never put TA on air -- silent regression we'd only
-    // notice with a DMR receiver.  Keying off vseq=1 (fragment 0)
-    // since fragment 0 has the LCSS=1 distinct LC payload.
+    // notice with a DMR receiver.  Keying off burst B (fragment 0);
+    // the stub encoder's AMBE never changes, so B bursts differ only
+    // in their embedded LC.
     let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine_with_callsign("N0CALL");
     // 36 PCM frames -> 12 bursts -> 2 full superframes.
     feed_audio(&mut m, 36).await;
     next_tx_headers(&mut m, &mut dmrd_out_rx).await;
-    let mut frag0: Vec<[u8; 4]> = Vec::new();
+    let mut frag0: Vec<[u8; DMR_DATA_SIZE]> = Vec::new();
     while let Some(pkt) = next_packet(&mut dmrd_out_rx) {
         let dmrd = Dmrd::parse(&pkt).unwrap();
         if dmrd.burst == Burst::Voice(VoiceSeq::B) {
-            let emb = dmr_wire::frame::extract_sync_section(&dmrd.dmr_data);
-            frag0.push([emb[1], emb[2], emb[3], emb[4]]);
+            frag0.push(dmrd.dmr_data);
         }
     }
     assert!(
@@ -1001,7 +998,7 @@ async fn tx_unkey_flushes_encoder_tail_before_terminator() {
     );
     let tail = Dmrd::parse(out[TX_HEADERS + 1].packet()).unwrap();
     assert_eq!(
-        extract_ambe(&tail.dmr_data),
+        voice_ambe(&tail.dmr_data),
         [TAIL_AMBE, *ambe::SILENCE_FRAME, *ambe::SILENCE_FRAME]
     );
 }

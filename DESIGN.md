@@ -61,8 +61,10 @@ async runtime sits on top of them.
 ```
 dmr-types       IDs, Slot, ColorCode, Destination, repeater fields
                 (Frequency, Callsign, Latitude, Longitude)
-dmr-wire        DMRD, Homebrew framing (homebrew), BPTC / FEC / burst
-                assembly.  Pure sync: dmr-types, sha2, thiserror only
+dmr-wire        DMRD, Homebrew framing (homebrew), burst facade
+                (burst: voice LC / voice bursts, embedded LC; BPTC,
+                FEC, sync kept private).  Pure sync: dmr-types, sha2,
+                thiserror only
 dmr-events      call metadata, stats events, callsign lookup type
 ambe            vocoder backends (neural, dynarmic, ThumbDV, AMBEserver)
 dsp, pcm-utils  audio chain, WAV / PCM helpers
@@ -443,7 +445,10 @@ captures (headers + terminators for 6 source radios).
 
 ### DMR Frame Assembly (ASL3 -> DMR)
 
-Implemented in `dmr-wire/src/{bptc,embedded_lc,rs,fec,sync,frame}.rs`:
+Implemented in `dmr-wire/src/{bptc,embedded_lc,rs,fec,sync,frame}.rs`,
+all crate-private; `dmr-wire/src/burst.rs` is the public facade
+(`voice_lc_burst`, `decode_voice_lc_burst`, `voice_burst`,
+`voice_ambe`, `EmbeddedLc::{voice, talker_alias}`, `VoiceLcKind`):
 
 - `fec.rs` -- Golay(20,8,7), Hamming(13,9,3), Hamming(15,11,3),
   Hamming(16,11,4), QR(16,7,6) encoders.  Tables and parity equations

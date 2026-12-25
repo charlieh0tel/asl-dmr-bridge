@@ -1,7 +1,9 @@
 //! DMR Layer 2 and Homebrew wire codec: DMRD packets, Homebrew
 //! session framing (`homebrew`), voice burst disassembly + assembly,
-//! and FEC encoders.  Pure and sync; the async voice runtime that
-//! drives these is `dmr-gateway`.
+//! and FEC encoders.  Burst building is reached through the `burst`
+//! facade; the FEC, BPTC, sync and frame modules are crate-private.
+//! Pure and sync; the async voice runtime that drives these is
+//! `dmr-gateway`.
 //!
 //! See DESIGN.md "Voice Frame -- DMRD", "DMR Voice Burst
 //! Disassembly", and "DMR Frame Assembly".  Primary reference for
@@ -42,12 +44,13 @@
 //! promote to `pub(crate)` when an RF reception path appears.
 //! See `docs/TEST-VECTORS.md` for the full coverage matrix.
 
-pub mod bptc;
+pub(crate) mod bptc;
+pub mod burst;
 pub mod dmrd;
-pub mod embedded_lc;
+pub(crate) mod embedded_lc;
 pub(crate) mod fec;
-pub mod frame;
+pub(crate) mod frame;
 pub mod homebrew;
 pub(crate) mod rs;
-pub mod sync;
-pub mod talker_alias;
+pub(crate) mod sync;
+pub(crate) mod talker_alias;
