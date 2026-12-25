@@ -1,4 +1,8 @@
-//! Unified half-duplex voice task with PTT state machine.
+//! FM <-> DMR voice gateway runtime: the unified half-duplex voice
+//! task with its PTT state machine, codec thread, and outbound DMRD
+//! queue.  Built on `dmr-wire` (burst / FEC / DMRD codec) and `ambe`
+//! (vocoder); the Homebrew session and FM transport live in the
+//! binary.
 //!
 //! Handles both DMR->ASL3 (RX/decode) and ASL3->DMR (TX/encode)
 //! with a single `Codec`.  PTT state determines direction;
@@ -7,8 +11,8 @@
 //! States: Idle -> Rx -> RxHang -> Idle, or Idle -> Tx -> TxTail ->
 //! Idle.  RX and RxHang block TX.  TX and TxTail block RX.
 //!
-//! `PttMachine` and the per-state types live in the `ptt` submodule;
-//! this file holds the public surface (`Direction`, `VoiceConfig`,
+//! `PttMachine` and the per-state types live in the `ptt` module;
+//! the crate root holds the public surface (`Direction`, `VoiceConfig`,
 //! `voice_task`) plus the pure helpers that don't carry state.
 
 use std::time::Duration;
@@ -30,16 +34,17 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use tracing::warn;
 
-use super::audio::AudioFrame;
-use super::audio::VOICE_SAMPLES;
-use super::bptc::VoiceLcKind;
-use super::bptc::decode_voice_lc_burst;
-use super::dmrd::Burst;
-use super::dmrd::DMR_DATA_SIZE;
-use super::dmrd::Dmrd;
+use crate::audio::AudioFrame;
+use crate::audio::VOICE_SAMPLES;
+use dmr_wire::bptc::VoiceLcKind;
+use dmr_wire::bptc::decode_voice_lc_burst;
+use dmr_wire::dmrd::Burst;
+use dmr_wire::dmrd::DMR_DATA_SIZE;
+use dmr_wire::dmrd::Dmrd;
 
 use outbound::DmrdOutSender;
 
+pub mod audio;
 mod codec_thread;
 mod diagnostics;
 pub mod outbound;
@@ -70,13 +75,13 @@ pub enum ControlEvent {
 
 // --- Pure helpers ---
 //
-// DMR-module types (`Slot`, `Destination`, `Direction`)
+// DMR types (`Slot`, `Destination`, `Direction`)
 // mirror ETSI TS 102 361 wire shapes and are the only config types
-// this module exposes.  The binary's `crate::config::GatewayMode`,
+// this crate exposes.  The binary's `crate::config::GatewayMode`,
 // `crate::types::TimeSlot`, and `crate::config::CallType` are
 // application-layer aliases; translation happens at `VoiceConfig`
-// construction in `main.rs`, not here.  This keeps the DMR layer
-// free of application types so it can lift into a library crate.
+// construction in `main.rs`, not here.  This keeps the gateway
+// free of application types.
 
 /// Log-only validation of an inbound voice LC header or terminator.
 /// Decodes the BPTC(196,96) matrix with Hamming correction, unmaskes
@@ -172,9 +177,9 @@ fn build_dmrd(
 
 // --- Public config ---
 
-/// Direction mode for the voice gateway.  Local to the DMR module so
+/// Direction mode for the voice gateway.  Local to this crate so
 /// the binary's `crate::config::GatewayMode` can be translated at the
-/// `VoiceConfig` construction boundary and the DMR module stays free
+/// `VoiceConfig` construction boundary and the gateway stays free
 /// of application types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {

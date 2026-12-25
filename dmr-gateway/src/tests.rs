@@ -1,20 +1,13 @@
-use super::outbound;
-use super::outbound::DmrdOutReceiver;
-use super::outbound::Outbound;
-use super::ptt::PttMachine;
-use super::ptt::PttState;
-use super::ptt::STREAM_LOCK;
-use super::ptt::SUPERFRAME_BURSTS;
-use super::ptt::TX_HEADERS;
-use super::ptt::TX_VOICE_BACKLOG;
 use super::*;
-use crate::bptc::build_voice_lc_body;
-use crate::dmrd::DataType;
-use crate::dmrd::PACKET_SIZE;
-use crate::dmrd::VoiceSeq;
-use crate::embedded_lc::build_fragments;
-use crate::frame::extract_ambe;
-use crate::talker_alias::encode_talker_alias_lcs;
+use crate::outbound;
+use crate::outbound::DmrdOutReceiver;
+use crate::outbound::Outbound;
+use crate::ptt::PttMachine;
+use crate::ptt::PttState;
+use crate::ptt::STREAM_LOCK;
+use crate::ptt::SUPERFRAME_BURSTS;
+use crate::ptt::TX_HEADERS;
+use crate::ptt::TX_VOICE_BACKLOG;
 use ambe::Decoder;
 use ambe::Encoder;
 use dmr_events::CallDirection;
@@ -29,6 +22,13 @@ use dmr_types::PcmFrame;
 use dmr_types::StreamId;
 use dmr_types::SubscriberId;
 use dmr_types::Talkgroup;
+use dmr_wire::bptc::build_voice_lc_body;
+use dmr_wire::dmrd::DataType;
+use dmr_wire::dmrd::PACKET_SIZE;
+use dmr_wire::dmrd::VoiceSeq;
+use dmr_wire::embedded_lc::build_fragments;
+use dmr_wire::frame::extract_ambe;
+use dmr_wire::talker_alias::encode_talker_alias_lcs;
 use tokio::time::Instant;
 
 struct StubVocoder;
@@ -730,7 +730,7 @@ async fn tx_voice_lc_airs_every_other_superframe() {
                     Burst::Voice(VoiceSeq::B | VoiceSeq::C | VoiceSeq::D | VoiceSeq::E)
                 )
             })
-            .map(|d| super::super::frame::extract_sync_section(&d.dmr_data))
+            .map(|d| dmr_wire::frame::extract_sync_section(&d.dmr_data))
             .collect();
         embedded.push(superframe);
     }
@@ -793,7 +793,7 @@ async fn tx_lc_rotation_alternates_across_superframes() {
     while let Some(pkt) = next_packet(&mut dmrd_out_rx) {
         let dmrd = Dmrd::parse(&pkt).unwrap();
         if dmrd.burst == Burst::Voice(VoiceSeq::B) {
-            let emb = super::super::frame::extract_sync_section(&dmrd.dmr_data);
+            let emb = dmr_wire::frame::extract_sync_section(&dmrd.dmr_data);
             frag0.push([emb[1], emb[2], emb[3], emb[4]]);
         }
     }
@@ -1629,7 +1629,7 @@ async fn idle_timeout_is_noop() {
 async fn rx_voice_for_different_stream_switches_stream_id() {
     // Mid-Rx, a voice frame for a new stream_id re-homes Rx onto
     // the new stream rather than dropping or starting a parallel
-    // state.  Covers the voice.rs `"RX stream change"` branch.
+    // state.  Covers the `"RX stream change"` branch.
     let (mut m, _audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_dmrd(&header_dmrd(0xAAA1)).await;
     silence_active_rx(&mut m);

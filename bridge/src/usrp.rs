@@ -1,5 +1,5 @@
 //! Bridge between the USRP wire format (`usrp_wire`) and
-//! `dmr_wire::audio::AudioFrame`.  rx_task strips the USRP-specific
+//! `dmr_gateway::audio::AudioFrame`.  rx_task strips the USRP-specific
 //! fields (seq, talkgroup, FrameType) and forwards an AudioFrame to
 //! `voice_task`; tx_task does the inverse, attaching wire fields and
 //! pacing the voice frames out at 20 ms.
@@ -20,8 +20,8 @@ use tracing::warn;
 use dmr_events::CallDirection;
 use dmr_events::MetaEvent;
 use dmr_events::StatsEvent;
+use dmr_gateway::audio::AudioFrame;
 use dmr_types::StreamId;
-use dmr_wire::audio::AudioFrame;
 use usrp_wire::Frame;
 use usrp_wire::FrameType;
 use usrp_wire::PACKET_SIZE;
@@ -977,11 +977,11 @@ mod tests {
         let (_audio_in_tx, audio_in_rx) = mpsc::channel(CHANNEL_DEPTH);
         let (_control_tx, control_rx) = mpsc::channel(CHANNEL_DEPTH);
         let (audio_out_tx, audio_out_rx) = mpsc::channel(CHANNEL_DEPTH);
-        let (dmrd_out_tx, _dmrd_out_rx) = dmr_wire::voice::outbound::channel(CHANNEL_DEPTH);
+        let (dmrd_out_tx, _dmrd_out_rx) = dmr_gateway::outbound::channel(CHANNEL_DEPTH);
         let (metadata_tx, metadata_rx) = mpsc::channel(CHANNEL_DEPTH);
         let cancel = tokio_util::sync::CancellationToken::new();
-        let voice_config = dmr_wire::voice::VoiceConfig {
-            gateway: dmr_wire::voice::Direction::Both,
+        let voice_config = dmr_gateway::VoiceConfig {
+            gateway: dmr_gateway::Direction::Both,
             slot: dmr_types::Slot::One,
             destination: dmr_types::Destination::Group(
                 dmr_types::Talkgroup::try_from(TALKGROUP).unwrap(),
@@ -997,23 +997,23 @@ mod tests {
             color_code: dmr_types::ColorCode::try_from(1).unwrap(),
             callsign: String::new(),
         };
-        let io = dmr_wire::voice::VoiceIo {
+        let io = dmr_gateway::VoiceIo {
             dmrd_in: dmrd_in_rx,
             audio_in: audio_in_rx,
             control_in: control_rx,
-            outputs: dmr_wire::voice::VoiceOutputs {
+            outputs: dmr_gateway::VoiceOutputs {
                 audio: audio_out_tx,
                 dmrd: dmrd_out_tx,
                 metadata: metadata_tx,
                 stats: None,
             },
         };
-        let voice = tokio::spawn(dmr_wire::voice::voice_task(
+        let voice = tokio::spawn(dmr_gateway::voice_task(
             io,
             None,
             ambe::Codec::split(Box::new(NullEncoder), Box::new(StuckFlushDecoder)),
             voice_config,
-            dmr_wire::voice::PttDiagnostics::default(),
+            dmr_gateway::PttDiagnostics::default(),
             cancel.clone(),
         ));
         let tx = tokio::spawn(tx_task(

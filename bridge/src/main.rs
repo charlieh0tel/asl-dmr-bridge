@@ -374,7 +374,7 @@ async fn async_main() -> anyhow::Result<()> {
     // DMRD outbound: voice task -> homebrew_client.  One FIFO so a
     // stream's header -> voice -> terminator order holds on the wire;
     // voice is budgeted (best-effort), control is never dropped.
-    let (dmrd_out_tx, dmrd_out_rx) = dmr_wire::voice::outbound::channel(DMRD_OUT_VOICE_DEPTH);
+    let (dmrd_out_tx, dmrd_out_rx) = dmr_gateway::outbound::channel(DMRD_OUT_VOICE_DEPTH);
 
     // Voice PCM: voice task -> USRP tx (paced drain).
     let (audio_out_tx, audio_out_rx) = mpsc::channel(AUDIO_OUT_DEPTH);
@@ -410,11 +410,11 @@ async fn async_main() -> anyhow::Result<()> {
     // codec's own gain (chip GAIN) at unity so it never stacks.
     vocoder.set_gain(dsp::dB::UNITY, dsp::dB::UNITY)?;
 
-    let voice_config = dmr_wire::voice::VoiceConfig {
+    let voice_config = dmr_gateway::VoiceConfig {
         gateway: match config.dmr.gateway {
-            config::GatewayMode::Both => dmr_wire::voice::Direction::Both,
-            config::GatewayMode::DmrToFm => dmr_wire::voice::Direction::DmrToFm,
-            config::GatewayMode::FmToDmr => dmr_wire::voice::Direction::FmToDmr,
+            config::GatewayMode::Both => dmr_gateway::Direction::Both,
+            config::GatewayMode::DmrToFm => dmr_gateway::Direction::DmrToFm,
+            config::GatewayMode::FmToDmr => dmr_gateway::Direction::FmToDmr,
         },
         slot: config.dmr.slot,
         destination: config.dmr.destination(),
@@ -429,7 +429,7 @@ async fn async_main() -> anyhow::Result<()> {
         color_code: config.peer.color_code,
         callsign: config.peer.callsign.as_str().to_string(),
     };
-    let voice_diagnostics = dmr_wire::voice::PttDiagnostics {
+    let voice_diagnostics = dmr_gateway::PttDiagnostics {
         pcm_record_dir: config.diagnostics.pcm_record_dir.clone(),
     };
 
@@ -443,18 +443,18 @@ async fn async_main() -> anyhow::Result<()> {
     let voice = spawn_branch(&cancel, {
         let cancel = cancel.clone();
         async move {
-            let io = dmr_wire::voice::VoiceIo {
+            let io = dmr_gateway::VoiceIo {
                 dmrd_in: dmrd_in_rx,
                 audio_in: audio_in_rx,
                 control_in: voice_ctl_rx,
-                outputs: dmr_wire::voice::VoiceOutputs {
+                outputs: dmr_gateway::VoiceOutputs {
                     audio: audio_out_tx,
                     dmrd: dmrd_out_tx,
                     metadata: metadata_tx,
                     stats: Some(stats_tx),
                 },
             };
-            dmr_wire::voice::voice_task(
+            dmr_gateway::voice_task(
                 io,
                 callsign_lookup,
                 vocoder,

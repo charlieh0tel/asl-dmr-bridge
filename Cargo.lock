@@ -149,6 +149,7 @@ dependencies = [
  "clap_mangen",
  "cpal",
  "dmr-events",
+ "dmr-gateway",
  "dmr-subscriber",
  "dmr-types",
  "dmr-wire",
@@ -689,6 +690,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "dmr-gateway"
+version = "2.29.7"
+dependencies = [
+ "ambe",
+ "dmr-events",
+ "dmr-types",
+ "dmr-wire",
+ "dsp",
+ "getrandom 0.4.4",
+ "pcm-utils",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "dmr-subscriber"
 version = "2.29.7"
 dependencies = [
@@ -712,19 +730,11 @@ dependencies = [
 name = "dmr-wire"
 version = "2.29.7"
 dependencies = [
- "ambe",
- "dmr-events",
  "dmr-types",
- "dsp",
- "getrandom 0.4.4",
  "hex",
- "pcm-utils",
  "proptest",
  "sha2",
  "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
 ]
 
 [[package]]

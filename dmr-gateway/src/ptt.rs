@@ -31,41 +31,41 @@ use tracing::info;
 use tracing::warn;
 
 use crate::audio::AudioFrame;
-use crate::bptc::VoiceLcKind;
-use crate::bptc::build_data_burst;
-use crate::bptc::build_voice_lc;
-use crate::bptc::build_voice_lc_body;
-use crate::dmrd::Burst;
-use crate::dmrd::DataType;
-use crate::dmrd::Dmrd;
-use crate::dmrd::PACKET_SIZE;
-use crate::dmrd::VoiceSeq;
-use crate::embedded_lc::build_fragments;
-use crate::embedded_lc::lcss_for_fragment;
-use crate::frame::assemble_burst;
-use crate::frame::extract_ambe;
-use crate::sync::BS_DATA_SYNC;
-use crate::sync::BS_VOICE_SYNC;
-use crate::sync::build_emb_section;
-use crate::sync::build_null_emb;
-use crate::talker_alias;
+use dmr_wire::bptc::VoiceLcKind;
+use dmr_wire::bptc::build_data_burst;
+use dmr_wire::bptc::build_voice_lc;
+use dmr_wire::bptc::build_voice_lc_body;
+use dmr_wire::dmrd::Burst;
+use dmr_wire::dmrd::DataType;
+use dmr_wire::dmrd::Dmrd;
+use dmr_wire::dmrd::PACKET_SIZE;
+use dmr_wire::dmrd::VoiceSeq;
+use dmr_wire::embedded_lc::build_fragments;
+use dmr_wire::embedded_lc::lcss_for_fragment;
+use dmr_wire::frame::assemble_burst;
+use dmr_wire::frame::extract_ambe;
+use dmr_wire::sync::BS_DATA_SYNC;
+use dmr_wire::sync::BS_VOICE_SYNC;
+use dmr_wire::sync::build_emb_section;
+use dmr_wire::sync::build_null_emb;
+use dmr_wire::talker_alias;
 
-use super::BURST_INTERVAL;
-use super::ControlEvent;
-use super::Direction;
-use super::FRAMES_PER_BURST;
-use super::PttDiagnostics;
-use super::SILENCE;
-use super::VoiceConfig;
-use super::VoiceOutputs;
-use super::build_dmrd;
-use super::check_voice_lc;
-use super::codec_thread::CodecThread;
-use super::make_unkey_frame;
-use super::make_voice_frame;
-use super::matches_config;
-use super::new_stream_id;
-use super::outbound::DmrdOutSender;
+use crate::BURST_INTERVAL;
+use crate::ControlEvent;
+use crate::Direction;
+use crate::FRAMES_PER_BURST;
+use crate::PttDiagnostics;
+use crate::SILENCE;
+use crate::VoiceConfig;
+use crate::VoiceOutputs;
+use crate::build_dmrd;
+use crate::check_voice_lc;
+use crate::codec_thread::CodecThread;
+use crate::make_unkey_frame;
+use crate::make_voice_frame;
+use crate::matches_config;
+use crate::new_stream_id;
+use crate::outbound::DmrdOutSender;
 
 /// Beyond this gap, frame-repeat compensation costs more wire
 /// RTT than the burst budget allows and sounds broken past
@@ -397,7 +397,7 @@ pub(crate) struct PttMachine {
     /// Last RX stream that ended normally, while its holdoff lasts.
     /// Orthogonal to `state` so it survives RxHang -> Idle.
     ended_rx: Option<EndedRxStream>,
-    diag: super::diagnostics::CallDiagnostics,
+    diag: crate::diagnostics::CallDiagnostics,
 }
 
 impl PttMachine {
@@ -415,7 +415,7 @@ impl PttMachine {
             metadata: metadata_tx,
             stats: stats_tx,
         } = outputs;
-        let diag = super::diagnostics::CallDiagnostics::new(diagnostics.pcm_record_dir);
+        let diag = crate::diagnostics::CallDiagnostics::new(diagnostics.pcm_record_dir);
         // Validate the configured callsign once: a non-empty value
         // that the TA encoder rejects (non-ASCII or >31 chars) means
         // outbound calls will silently emit no Talker Alias.  Warn at
@@ -613,7 +613,7 @@ impl PttMachine {
                 Vec::new()
             });
         for pcm in &tail {
-            super::diagnostics::record_pcm(
+            crate::diagnostics::record_pcm(
                 &mut self.diag.rx_recorder,
                 &mut self.diag.rx_levels,
                 pcm,
@@ -1144,7 +1144,7 @@ impl PttMachine {
                                     "dmr_to_fm gap decode over 20ms budget"
                                 );
                             }
-                            super::diagnostics::record_pcm(&mut rx_rec, &mut rx_acc, &pcm, "rx");
+                            crate::diagnostics::record_pcm(&mut rx_rec, &mut rx_acc, &pcm, "rx");
                             permit.send(make_voice_frame(pcm, pkt.stream_id));
                         }
                         Err(e) => {
@@ -1167,7 +1167,7 @@ impl PttMachine {
                                 );
                             }
                             self.stats.voice_frame(CallDirection::DmrToFm, elapsed);
-                            super::diagnostics::record_pcm(&mut rx_rec, &mut rx_acc, &pcm, "rx");
+                            crate::diagnostics::record_pcm(&mut rx_rec, &mut rx_acc, &pcm, "rx");
                             permit.send(make_voice_frame(pcm, pkt.stream_id));
                         }
                         Err(e) => {
