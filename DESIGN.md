@@ -492,9 +492,11 @@ TxTail block RX.
   decoder tail (no unkey; same stream), then reset the decoder.
 - Ignored in Tx.
 
-**Stream timeout** (`on_timeout`): if `stream_timeout` elapses in Rx
-without new voice frames, send USRP unkey and enter RxHang.  Handles
-lost terminators.
+**Stream timeout** (`on_timeout`): if `stream_timeout` (default
+1.5 s, MMDVMHost's DMR network watchdog) elapses in Rx without new
+voice frames, send USRP unkey and enter RxHang.  Handles lost
+terminators.  Longer than `STREAM_LOCK`, so another stream's voice
+can take over a silent call before it times out.
 
 **Hang timer**: `RxHang(deadline)` delays returning to Idle so brief
 pauses in speech don't drop PTT.  TX attempts during hang are ignored.
