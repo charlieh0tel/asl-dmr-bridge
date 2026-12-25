@@ -5,7 +5,9 @@ use super::ptt::PttMachine;
 use super::ptt::PttState;
 use super::ptt::STREAM_LOCK;
 use super::*;
+use crate::dmrd::DataType;
 use crate::dmrd::PACKET_SIZE;
+use crate::dmrd::VoiceSeq;
 use crate::frame::extract_ambe;
 use ambe::Decoder;
 use ambe::Encoder;
@@ -119,19 +121,17 @@ fn assert_tx_stream_order(out: &[Outbound]) {
     };
     assert!(matches!(first, Outbound::Control(_)), "first: {first:?}");
     let hdr = Dmrd::parse(first.packet()).unwrap();
-    assert_eq!(hdr.frame_type, FrameType::DataSync);
-    assert_eq!(hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+    assert_eq!(hdr.burst, Burst::Data(DataType::VoiceLcHeader));
     assert!(!voice.is_empty(), "expected at least one voice burst");
     for v in voice {
         assert!(matches!(v, Outbound::Voice(_)), "mid-stream: {v:?}");
         let dmrd = Dmrd::parse(v.packet()).unwrap();
-        assert_ne!(dmrd.frame_type, FrameType::DataSync);
+        assert!(matches!(dmrd.burst, Burst::Voice(_) | Burst::VoiceSync));
         assert_eq!(dmrd.stream_id, hdr.stream_id);
     }
     assert!(matches!(last, Outbound::Control(_)), "last: {last:?}");
     let term = Dmrd::parse(last.packet()).unwrap();
-    assert_eq!(term.frame_type, FrameType::DataSync);
-    assert_eq!(term.dtype_vseq, DATA_TYPE_VOICE_TERMINATOR);
+    assert_eq!(term.burst, Burst::Data(DataType::TerminatorWithLc));
     assert_eq!(term.stream_id, hdr.stream_id);
 }
 
@@ -201,8 +201,7 @@ fn voice_dmrd(stream_id: u32) -> Dmrd {
         destination: tg91(),
         repeater_id: dmr_types::DmrId::try_from(12345).unwrap(),
         slot: Slot::One,
-        frame_type: FrameType::Voice,
-        dtype_vseq: 0,
+        burst: Burst::Voice(VoiceSeq::A),
         stream_id: StreamId::from(stream_id),
         dmr_data: [0u8; DMR_DATA_SIZE],
     }
@@ -215,8 +214,7 @@ fn header_dmrd(stream_id: u32) -> Dmrd {
         destination: tg91(),
         repeater_id: dmr_types::DmrId::try_from(12345).unwrap(),
         slot: Slot::One,
-        frame_type: FrameType::DataSync,
-        dtype_vseq: DATA_TYPE_VOICE_HEADER,
+        burst: Burst::Data(DataType::VoiceLcHeader),
         stream_id: StreamId::from(stream_id),
         dmr_data: [0u8; DMR_DATA_SIZE],
     }
@@ -229,8 +227,7 @@ fn terminator_dmrd(stream_id: u32) -> Dmrd {
         destination: tg91(),
         repeater_id: dmr_types::DmrId::try_from(12345).unwrap(),
         slot: Slot::One,
-        frame_type: FrameType::DataSync,
-        dtype_vseq: DATA_TYPE_VOICE_TERMINATOR,
+        burst: Burst::Data(DataType::TerminatorWithLc),
         stream_id: StreamId::from(stream_id),
         dmr_data: [0u8; DMR_DATA_SIZE],
     }
@@ -570,8 +567,7 @@ async fn tx_keyup_sends_header() {
     assert!(matches!(m.state, PttState::Tx(_)));
     let pkt = next_packet(&mut dmrd_out_rx).unwrap();
     let dmrd = Dmrd::parse(&pkt).unwrap();
-    assert_eq!(dmrd.frame_type, FrameType::DataSync);
-    assert_eq!(dmrd.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+    assert_eq!(dmrd.burst, Burst::Data(DataType::VoiceLcHeader));
 }
 
 /// make_machine with a custom callsign so the TX-entry path
@@ -682,13 +678,13 @@ async fn tx_lc_rotation_alternates_across_superframes() {
     assert!(matches!(
         Dmrd::parse(&next_packet(&mut dmrd_out_rx).expect("expected header"))
             .unwrap()
-            .dtype_vseq,
-        DATA_TYPE_VOICE_HEADER
+            .burst,
+        Burst::Data(DataType::VoiceLcHeader)
     ));
     let mut frag0: Vec<[u8; 4]> = Vec::new();
     while let Some(pkt) = next_packet(&mut dmrd_out_rx) {
         let dmrd = Dmrd::parse(&pkt).unwrap();
-        if dmrd.frame_type == FrameType::Voice && dmrd.dtype_vseq == 1 {
+        if dmrd.burst == Burst::Voice(VoiceSeq::B) {
             let emb = super::super::frame::extract_sync_section(&dmrd.dmr_data);
             frag0.push([emb[1], emb[2], emb[3], emb[4]]);
         }
@@ -722,7 +718,7 @@ async fn tx_unkey_sends_terminator() {
         last = Some(pkt);
     }
     let dmrd = Dmrd::parse(last.as_ref().unwrap()).unwrap();
-    assert_eq!(dmrd.dtype_vseq, DATA_TYPE_VOICE_TERMINATOR);
+    assert_eq!(dmrd.burst, Burst::Data(DataType::TerminatorWithLc));
 }
 
 /// Assert the decoder tail reaches FM on `stream_id` immediately
@@ -986,7 +982,7 @@ async fn tx_keyup_during_tail_releases_tail_then_starts_new_call() {
     assert_tx_stream_order(old);
     assert_eq!(old.len(), 2 + TAIL_PACKETS);
     let hdr = Dmrd::parse(hdr.packet()).unwrap();
-    assert_eq!(hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+    assert_eq!(hdr.burst, Burst::Data(DataType::VoiceLcHeader));
     assert_eq!(hdr.stream_id, new_stream);
 }
 
@@ -1089,7 +1085,7 @@ async fn tx_timeout_emits_terminator() {
     let mut saw_term = false;
     while let Some(pkt) = next_packet(&mut dmrd_out_rx) {
         let dmrd = Dmrd::parse(&pkt).unwrap();
-        if dmrd.frame_type == FrameType::DataSync && dmrd.dtype_vseq == DATA_TYPE_VOICE_TERMINATOR {
+        if dmrd.burst == Burst::Data(DataType::TerminatorWithLc) {
             saw_term = true;
         }
     }
@@ -1119,18 +1115,19 @@ async fn run_stuck_key_past_timeout(
         .collect()
 }
 
-fn count_dtype(pkts: &[Dmrd], dtype: u8) -> usize {
-    pkts.iter()
-        .filter(|d| d.frame_type == FrameType::DataSync && d.dtype_vseq == dtype)
-        .count()
+fn count_burst(pkts: &[Dmrd], burst: Burst) -> usize {
+    pkts.iter().filter(|d| d.burst == burst).count()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_timeout_locks_out_stuck_key() {
     let (mut m, _audio_rx, mut dmrd_out_rx, _metadata_rx) = make_machine();
     let pkts = run_stuck_key_past_timeout(&mut m, &mut dmrd_out_rx).await;
-    assert_eq!(count_dtype(&pkts, DATA_TYPE_VOICE_HEADER), 1);
-    assert_eq!(count_dtype(&pkts, DATA_TYPE_VOICE_TERMINATOR), 1);
+    assert_eq!(count_burst(&pkts, Burst::Data(DataType::VoiceLcHeader)), 1);
+    assert_eq!(
+        count_burst(&pkts, Burst::Data(DataType::TerminatorWithLc)),
+        1
+    );
     assert!(matches!(m.state, PttState::Idle));
 }
 
@@ -1146,7 +1143,7 @@ async fn tx_lockout_cleared_by_unkey() {
     m.on_audio(&voice_audio()).await;
     assert!(matches!(m.state, PttState::Tx(_)));
     let hdr = Dmrd::parse(dmrd_out_rx.try_recv().expect("expected header").packet()).unwrap();
-    assert_eq!(hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+    assert_eq!(hdr.burst, Burst::Data(DataType::VoiceLcHeader));
 }
 
 /// Back-date a TX call's last keyed audio past `fm_idle_timeout`, as
@@ -1188,7 +1185,7 @@ async fn tx_lost_unkey_ends_after_fm_idle_without_lockout() {
     m.on_audio(&voice_audio()).await;
     assert!(matches!(m.state, PttState::Tx(_)));
     let hdr = Dmrd::parse(dmrd_out_rx.try_recv().expect("expected header").packet()).unwrap();
-    assert_eq!(hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+    assert_eq!(hdr.burst, Burst::Data(DataType::VoiceLcHeader));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1216,7 +1213,7 @@ async fn tx_lockout_cleared_by_fm_idle() {
     assert!(m.tx_lockout.is_none());
     assert!(matches!(m.state, PttState::Tx(_)));
     let hdr = Dmrd::parse(dmrd_out_rx.try_recv().expect("expected header").packet()).unwrap();
-    assert_eq!(hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+    assert_eq!(hdr.burst, Burst::Data(DataType::VoiceLcHeader));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1235,7 +1232,7 @@ async fn tx_lockout_expires_after_max_while_keyed() {
     assert!(m.tx_lockout.is_none());
     assert!(matches!(m.state, PttState::Tx(_)));
     let hdr = Dmrd::parse(dmrd_out_rx.try_recv().expect("expected header").packet()).unwrap();
-    assert_eq!(hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+    assert_eq!(hdr.burst, Burst::Data(DataType::VoiceLcHeader));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1280,7 +1277,10 @@ async fn tx_timeout_enforced_on_audio_backlog() {
     let pkts: Vec<_> = std::iter::from_fn(|| dmrd_out_rx.try_recv())
         .map(|out| Dmrd::parse(out.packet()).unwrap())
         .collect();
-    assert_eq!(count_dtype(&pkts, DATA_TYPE_VOICE_TERMINATOR), 1);
+    assert_eq!(
+        count_burst(&pkts, Burst::Data(DataType::TerminatorWithLc)),
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1676,8 +1676,7 @@ async fn integration_shutdown_in_tx_emits_terminator() {
     assert!(
         parsed
             .iter()
-            .any(|p| p.frame_type == FrameType::DataSync
-                && p.dtype_vseq == DATA_TYPE_VOICE_TERMINATOR),
+            .any(|p| p.burst == Burst::Data(DataType::TerminatorWithLc)),
         "shutdown should emit terminator; got {parsed:?}"
     );
     let _ = tokio::time::timeout(Duration::from_secs(1), rig.handle).await;
@@ -1695,8 +1694,7 @@ async fn tx_network_reset_drops_active_call() {
 
     m.on_audio(&voice_audio()).await;
     let restarted = Dmrd::parse(&next_packet(&mut dmrd_out_rx).unwrap()).unwrap();
-    assert_eq!(restarted.frame_type, FrameType::DataSync);
-    assert_eq!(restarted.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+    assert_eq!(restarted.burst, Burst::Data(DataType::VoiceLcHeader));
     assert_ne!(restarted.stream_id, hdr.stream_id);
 }
 
@@ -1707,7 +1705,7 @@ async fn integration_network_reset_restarts_tx_with_fresh_header() {
     rig.audio_in.send(voice_audio()).await.unwrap();
     let first = rig.drain_dmrd_out().await;
     let first_hdr = Dmrd::parse(first.first().unwrap().packet()).unwrap();
-    assert_eq!(first_hdr.dtype_vseq, DATA_TYPE_VOICE_HEADER);
+    assert_eq!(first_hdr.burst, Burst::Data(DataType::VoiceLcHeader));
 
     rig.audio_in.send(voice_audio()).await.unwrap();
     rig.control_in
@@ -1723,7 +1721,7 @@ async fn integration_network_reset_restarts_tx_with_fresh_header() {
         .collect();
     let hdr = parsed
         .iter()
-        .find(|p| p.frame_type == FrameType::DataSync && p.dtype_vseq == DATA_TYPE_VOICE_HEADER)
+        .find(|p| p.burst == Burst::Data(DataType::VoiceLcHeader))
         .expect("expected fresh header after network reset");
     assert_ne!(hdr.stream_id, first_hdr.stream_id);
 

@@ -31,12 +31,15 @@ use tracing::info;
 use tracing::warn;
 
 use crate::audio::AudioFrame;
+use crate::bptc::VoiceLcKind;
 use crate::bptc::build_data_burst;
 use crate::bptc::build_voice_lc;
 use crate::bptc::build_voice_lc_body;
+use crate::dmrd::Burst;
+use crate::dmrd::DataType;
 use crate::dmrd::Dmrd;
-use crate::dmrd::FrameType;
 use crate::dmrd::PACKET_SIZE;
+use crate::dmrd::VoiceSeq;
 use crate::embedded_lc::build_fragments;
 use crate::embedded_lc::lcss_for_fragment;
 use crate::frame::assemble_burst;
@@ -49,8 +52,6 @@ use crate::talker_alias;
 
 use super::BURST_INTERVAL;
 use super::ControlEvent;
-use super::DATA_TYPE_VOICE_HEADER;
-use super::DATA_TYPE_VOICE_TERMINATOR;
 use super::Direction;
 use super::FRAMES_PER_BURST;
 use super::PttDiagnostics;
@@ -134,7 +135,7 @@ impl TxLockout {
 pub(crate) struct TxCall {
     pub(crate) stream_id: StreamId,
     dmrd_seq: u8,
-    vseq: u8,
+    vseq: VoiceSeq,
     pcm_buf: Vec<PcmFrame>,
     pub(crate) started: Instant,
     /// When keyed FM audio last arrived; drives `fm_idle_timeout`.
@@ -147,12 +148,12 @@ pub(crate) struct TxCall {
     /// configured callsign fits as a Talker Alias header, a second
     /// entry holds the TA fragments and the rotation alternates
     /// voice / TA per superframe.  Each fragment-set has 4 entries
-    /// for voice bursts B-E (vseq 1..=4).  Burst F (vseq 5) uses
-    /// LCSS=0 null EMB; burst A (vseq 0) carries the sync pattern.
+    /// for voice bursts B-E.  Burst F uses LCSS=0 null EMB; burst A
+    /// carries the sync pattern.
     pub(crate) lc_rotation: Vec<[[u8; 4]; 4]>,
     /// Counts completed superframes since TX start (each superframe
     /// = 6 voice bursts).  Indexes `lc_rotation` so the consumed LC
-    /// alternates round-robin; advances when vseq wraps from 5 to 0.
+    /// alternates round-robin; advances when vseq wraps from F to A.
     pub(crate) superframe_idx: u32,
 }
 
@@ -596,8 +597,7 @@ impl PttMachine {
         if rx.stream_id == pkt.stream_id {
             return RxRoute::Active;
         }
-        let header =
-            pkt.frame_type == FrameType::DataSync && pkt.dtype_vseq == DATA_TYPE_VOICE_HEADER;
+        let header = pkt.burst == Burst::Data(DataType::VoiceLcHeader);
         if !header && now < rx.last_voice + STREAM_LOCK {
             debug!(
                 active = %rx.stream_id,
@@ -631,14 +631,11 @@ impl PttMachine {
     // --- TX burst builders ---
 
     fn build_tx_header(&self, tx: &mut TxCall) -> [u8; PACKET_SIZE] {
-        let lc = build_voice_lc(
-            self.config.destination,
-            self.config.src_id,
-            DATA_TYPE_VOICE_HEADER,
-        );
+        let kind = VoiceLcKind::Header;
+        let lc = build_voice_lc(self.config.destination, self.config.src_id, kind);
         let burst = build_data_burst(
             &lc,
-            DATA_TYPE_VOICE_HEADER,
+            kind.data_type(),
             self.config.color_code.value(),
             &BS_DATA_SYNC,
         );
@@ -646,8 +643,7 @@ impl PttMachine {
             tx.dmrd_seq,
             &self.config,
             tx.stream_id,
-            FrameType::DataSync,
-            DATA_TYPE_VOICE_HEADER,
+            Burst::Data(kind.data_type()),
             burst,
         );
         tx.dmrd_seq = tx.dmrd_seq.wrapping_add(1);
@@ -655,14 +651,11 @@ impl PttMachine {
     }
 
     fn build_tx_terminator(&self, tx: &mut TxCall) -> [u8; PACKET_SIZE] {
-        let lc = build_voice_lc(
-            self.config.destination,
-            self.config.src_id,
-            DATA_TYPE_VOICE_TERMINATOR,
-        );
+        let kind = VoiceLcKind::Terminator;
+        let lc = build_voice_lc(self.config.destination, self.config.src_id, kind);
         let burst = build_data_burst(
             &lc,
-            DATA_TYPE_VOICE_TERMINATOR,
+            kind.data_type(),
             self.config.color_code.value(),
             &BS_DATA_SYNC,
         );
@@ -670,8 +663,7 @@ impl PttMachine {
             tx.dmrd_seq,
             &self.config,
             tx.stream_id,
-            FrameType::DataSync,
-            DATA_TYPE_VOICE_TERMINATOR,
+            Burst::Data(kind.data_type()),
             burst,
         );
         tx.dmrd_seq = tx.dmrd_seq.wrapping_add(1);
@@ -701,7 +693,7 @@ impl PttMachine {
                     self.diag.record_tx_ambe(&encoded);
                 }
                 Err(e) => {
-                    warn!(vseq = tx.vseq, sub = i, "encode error: {e}");
+                    warn!(vseq = tx.vseq.index(), sub = i, "encode error: {e}");
                     return None;
                 }
             }
@@ -712,18 +704,19 @@ impl PttMachine {
     /// Wrap 3 channel-coded AMBE frames in a DMR voice burst with the
     /// vseq-correct sync/EMB section, build the DMRD packet, and
     /// advance `tx`'s vseq + dmrd_seq + superframe_idx.  Burst A
-    /// (vseq=0) carries `BS_VOICE_SYNC`; bursts B-E (vseq 1..=4) carry
-    /// embedded-LC fragments 0..3 with LCSS 1/3/3/2 per ETSI
-    /// TS 102 361-1; burst F (vseq=5) carries null EMB.
+    /// carries `BS_VOICE_SYNC`; bursts B-E carry embedded-LC fragments
+    /// 0..3 with LCSS 1/3/3/2 per ETSI TS 102 361-1; burst F carries
+    /// null EMB.
     fn build_voice_burst(
         &self,
         ambe: &[AmbeFrame; FRAMES_PER_BURST],
         tx: &mut TxCall,
     ) -> [u8; PACKET_SIZE] {
         let sync = match tx.vseq {
-            0 => BS_VOICE_SYNC,
-            n @ 1..=4 => {
-                let fragment_idx = (n - 1) as usize;
+            VoiceSeq::A => BS_VOICE_SYNC,
+            n @ (VoiceSeq::B | VoiceSeq::C | VoiceSeq::D | VoiceSeq::E) => {
+                // B carries fragment 0.
+                let fragment_idx = usize::from(n.index() - VoiceSeq::B.index());
                 let lc_idx = (tx.superframe_idx as usize) % tx.lc_rotation.len();
                 build_emb_section(
                     self.config.color_code.value(),
@@ -731,18 +724,17 @@ impl PttMachine {
                     &tx.lc_rotation[lc_idx][fragment_idx],
                 )
             }
-            _ => build_null_emb(self.config.color_code.value()),
+            VoiceSeq::F => build_null_emb(self.config.color_code.value()),
         };
         let burst = assemble_burst(ambe, &sync);
-        let ft = if tx.vseq == 0 {
-            FrameType::VoiceSync
-        } else {
-            FrameType::Voice
+        let kind = match tx.vseq {
+            VoiceSeq::A => Burst::VoiceSync,
+            n => Burst::Voice(n),
         };
-        let pkt = build_dmrd(tx.dmrd_seq, &self.config, tx.stream_id, ft, tx.vseq, burst);
+        let pkt = build_dmrd(tx.dmrd_seq, &self.config, tx.stream_id, kind, burst);
         tx.dmrd_seq = tx.dmrd_seq.wrapping_add(1);
-        let next_vseq = (tx.vseq + 1) % 6;
-        if next_vseq == 0 {
+        let next_vseq = tx.vseq.next();
+        if next_vseq == VoiceSeq::A {
             tx.superframe_idx = tx.superframe_idx.wrapping_add(1);
         }
         tx.vseq = next_vseq;
@@ -936,8 +928,8 @@ impl PttMachine {
             return;
         }
 
-        match pkt.frame_type {
-            FrameType::DataSync if pkt.dtype_vseq == DATA_TYPE_VOICE_HEADER => {
+        match pkt.burst {
+            Burst::Data(DataType::VoiceLcHeader) => {
                 // BM (and most DMR masters) sends 3 redundant voice
                 // headers per call for FEC; suppress the duplicates so
                 // the log + metadata emission fire once per stream.
@@ -950,17 +942,17 @@ impl PttMachine {
                     dst_id = pkt.destination.as_u32(),
                     "RX header"
                 );
-                check_voice_lc(pkt);
+                check_voice_lc(pkt, VoiceLcKind::Header);
                 self.start_rx_call(pkt, None);
             }
-            FrameType::DataSync if pkt.dtype_vseq == DATA_TYPE_VOICE_TERMINATOR => {
+            Burst::Data(DataType::TerminatorWithLc) => {
                 // matches! ends the immutable borrow on self.state before
                 // we need to mutate it; an if-let binding would linger.
                 let same_stream =
                     matches!(&self.state, PttState::Rx(rx) if rx.stream_id == pkt.stream_id);
                 if same_stream {
                     info!(stream_id = %pkt.stream_id, "RX terminator");
-                    check_voice_lc(pkt);
+                    check_voice_lc(pkt, VoiceLcKind::Terminator);
                     let PttState::Rx(rx) = self.take_state() else {
                         unreachable!("just matched Rx");
                     };
@@ -968,7 +960,7 @@ impl PttMachine {
                     self.state = PttState::RxHang(Instant::now() + self.config.hang_time);
                 }
             }
-            FrameType::Voice | FrameType::VoiceSync => {
+            Burst::Voice(_) | Burst::VoiceSync => {
                 // Continue the current Rx stream, or (Idle / RxHang /
                 // after ending a different stream) start one
                 // implicitly.  Tx already excluded above.
@@ -1093,7 +1085,7 @@ impl PttMachine {
                 self.diag.rx_recorder = rx_rec;
                 self.diag.rx_levels = rx_acc;
             }
-            _ => {}
+            Burst::Data(_) => {}
         }
     }
 
@@ -1171,7 +1163,7 @@ impl PttMachine {
             let mut tx = TxCall {
                 stream_id: new_stream_id(),
                 dmrd_seq: 0,
-                vseq: 0,
+                vseq: VoiceSeq::A,
                 pcm_buf: Vec::with_capacity(FRAMES_PER_BURST),
                 started: now,
                 last_audio: now,
@@ -1218,7 +1210,7 @@ impl PttMachine {
                 self.record_tx_frame(frame);
             }
             tx.last_burst = now;
-            let vseq = tx.vseq;
+            let vseq = tx.vseq.index();
             match self.build_tx_voice(&pcm, &mut tx).await {
                 Some((pkt, times)) => {
                     debug!(stream_id = %tx.stream_id, vseq, "TX voice");

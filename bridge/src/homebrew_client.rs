@@ -610,8 +610,7 @@ async fn keepalive_loop(
                             dst_id = pkt.destination.as_u32(),
                             stream_id = %pkt.stream_id,
                             slot = ?pkt.slot,
-                            frame_type = ?pkt.frame_type,
-                            dtype_vseq = pkt.dtype_vseq,
+                            burst = ?pkt.burst,
                             "DMRD rx"
                         );
                         if !inbound.forward(pkt) {

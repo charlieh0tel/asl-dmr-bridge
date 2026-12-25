@@ -393,7 +393,11 @@ deinterleaved codeword makes chip FEC fail and output silence.
 A voice superframe is: voice LC header, then repeating A-F voice bursts
 (each carrying 3 AMBE codewords = 60 ms of audio), ending with a voice
 terminator.  The DMRD flag byte carries frame_type + dtype_vseq so we can
-track position without decoding the embedded signaling.
+track position without decoding the embedded signaling.  `Dmrd` holds
+the pair as `dmrd::Burst`: `Voice(VoiceSeq)` (A-F), `VoiceSync` (burst
+A, dtype_vseq ignored on parse and sent as 0), or `Data(DataType)`
+(ETSI data type, reserved codes kept).  A voice sequence past F is a
+parse error.
 
 #### Test data
 
