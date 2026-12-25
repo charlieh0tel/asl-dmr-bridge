@@ -32,10 +32,11 @@ use tracing::warn;
 
 use super::audio::AudioFrame;
 use super::audio::VOICE_SAMPLES;
+use super::bptc::VoiceLcKind;
 use super::bptc::decode_voice_lc_burst;
+use super::dmrd::Burst;
 use super::dmrd::DMR_DATA_SIZE;
 use super::dmrd::Dmrd;
-use super::dmrd::FrameType;
 
 use outbound::DmrdOutSender;
 
@@ -44,8 +45,6 @@ mod diagnostics;
 pub mod outbound;
 mod ptt;
 
-const DATA_TYPE_VOICE_HEADER: u8 = 1;
-const DATA_TYPE_VOICE_TERMINATOR: u8 = 2;
 const FRAMES_PER_BURST: usize = 3;
 /// Duration of one 160-sample PCM / AMBE frame at 8 kHz, in ms.
 const FRAME_MS: u64 = 20;
@@ -84,8 +83,8 @@ pub enum ControlEvent {
 /// the RS(12,9) parity, and cross-checks the LC body's src/dst against
 /// the DMRD header.  Never drops a frame -- just emits warnings if
 /// something is off.
-fn check_voice_lc(pkt: &Dmrd) {
-    let Some(lc) = decode_voice_lc_burst(&pkt.dmr_data, pkt.dtype_vseq) else {
+fn check_voice_lc(pkt: &Dmrd, kind: VoiceLcKind) {
+    let Some(lc) = decode_voice_lc_burst(&pkt.dmr_data, kind) else {
         warn!(stream_id = %pkt.stream_id, "LC BPTC uncorrectable");
         return;
     };
@@ -161,8 +160,7 @@ fn build_dmrd(
     seq: u8,
     config: &VoiceConfig,
     stream_id: StreamId,
-    frame_type: FrameType,
-    dtype_vseq: u8,
+    burst: Burst,
     dmr_data: [u8; DMR_DATA_SIZE],
 ) -> Dmrd {
     Dmrd {
@@ -171,8 +169,7 @@ fn build_dmrd(
         destination: config.destination,
         repeater_id: config.repeater_id,
         slot: config.slot,
-        frame_type,
-        dtype_vseq,
+        burst,
         stream_id,
         dmr_data,
     }

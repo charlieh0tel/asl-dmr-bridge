@@ -913,11 +913,7 @@ mod tests {
         }
     }
 
-    fn inbound_dmrd(
-        frame_type: dmr_wire::dmrd::FrameType,
-        dtype_vseq: u8,
-        talkgroup: u32,
-    ) -> dmr_wire::dmrd::Dmrd {
+    fn inbound_dmrd(burst: dmr_wire::dmrd::Burst, talkgroup: u32) -> dmr_wire::dmrd::Dmrd {
         dmr_wire::dmrd::Dmrd {
             seq: 0,
             src_id: dmr_types::SubscriberId::try_from(1).unwrap(),
@@ -926,8 +922,7 @@ mod tests {
             ),
             repeater_id: dmr_types::DmrId::try_from(1).unwrap(),
             slot: dmr_types::Slot::One,
-            frame_type,
-            dtype_vseq,
+            burst,
             stream_id: StreamId::from(0x5150),
             dmr_data: [0u8; dmr_wire::dmrd::DMR_DATA_SIZE],
         }
@@ -939,7 +934,6 @@ mod tests {
         const CODEC_BUDGET: Duration = Duration::from_millis(200);
         const TALKGROUP: u32 = 9;
         const RECV_TIMEOUT: Duration = Duration::from_secs(5);
-        const VOICE_HEADER: u8 = 1;
         const CHANNEL_DEPTH: usize = 16;
 
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -999,14 +993,16 @@ mod tests {
         // Get voice_task into Rx so on_shutdown flushes the decoder.
         dmrd_in_tx
             .send(inbound_dmrd(
-                dmr_wire::dmrd::FrameType::DataSync,
-                VOICE_HEADER,
+                dmr_wire::dmrd::Burst::Data(dmr_wire::dmrd::DataType::VoiceLcHeader),
                 TALKGROUP,
             ))
             .await
             .unwrap();
         dmrd_in_tx
-            .send(inbound_dmrd(dmr_wire::dmrd::FrameType::Voice, 0, TALKGROUP))
+            .send(inbound_dmrd(
+                dmr_wire::dmrd::Burst::Voice(dmr_wire::dmrd::VoiceSeq::A),
+                TALKGROUP,
+            ))
             .await
             .unwrap();
         let mut buf = [0u8; PACKET_SIZE + RECV_SLACK];
