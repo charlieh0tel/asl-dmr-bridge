@@ -57,6 +57,7 @@ use super::FRAMES_PER_BURST;
 use super::PttDiagnostics;
 use super::SILENCE;
 use super::VoiceConfig;
+use super::VoiceOutputs;
 use super::build_dmrd;
 use super::check_voice_lc;
 use super::codec_thread::CodecThread;
@@ -296,21 +297,20 @@ pub(crate) struct PttMachine {
 }
 
 impl PttMachine {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "PttMachine owns the DMR, FM, metadata, and stats outputs alongside the existing voice-task wiring."
-    )]
     pub(crate) fn new(
         config: VoiceConfig,
         diagnostics: PttDiagnostics,
         vocoder: Codec,
-        audio_tx: mpsc::Sender<AudioFrame>,
-        dmrd_out: DmrdOutSender,
-        metadata_tx: mpsc::Sender<MetaEvent>,
-        stats_tx: Option<mpsc::Sender<StatsEvent>>,
+        outputs: VoiceOutputs,
         callsign_lookup: Option<CallsignLookup>,
         cancel: CancellationToken,
     ) -> Self {
+        let VoiceOutputs {
+            audio: audio_tx,
+            dmrd: dmrd_out,
+            metadata: metadata_tx,
+            stats: stats_tx,
+        } = outputs;
         let diag = super::diagnostics::CallDiagnostics::new(diagnostics.pcm_record_dir);
         // Validate the configured callsign once: a non-empty value
         // that the TA encoder rejects (non-ASCII or >31 chars) means

@@ -444,14 +444,19 @@ async fn async_main() -> anyhow::Result<()> {
     let voice = spawn_branch(&cancel, {
         let cancel = cancel.clone();
         async move {
+            let io = dmr_wire::voice::VoiceIo {
+                dmrd_in: dmrd_in_rx,
+                audio_in: audio_in_rx,
+                control_in: voice_ctl_rx,
+                outputs: dmr_wire::voice::VoiceOutputs {
+                    audio: audio_out_tx,
+                    dmrd: dmrd_out_tx,
+                    metadata: metadata_tx,
+                    stats: Some(stats_tx),
+                },
+            };
             dmr_wire::voice::voice_task(
-                dmrd_in_rx,
-                audio_in_rx,
-                voice_ctl_rx,
-                audio_out_tx,
-                dmrd_out_tx,
-                metadata_tx,
-                Some(stats_tx),
+                io,
                 callsign_lookup,
                 vocoder,
                 voice_config,
