@@ -596,7 +596,10 @@ pub(crate) struct DmrConfig {
     pub(crate) call_type: CallType,
     #[serde(deserialize_with = "crate::duration::deserialize")]
     pub(crate) hang_time: Duration,
-    #[serde(deserialize_with = "crate::duration::deserialize")]
+    #[serde(
+        deserialize_with = "crate::duration::deserialize",
+        default = "default_stream_timeout"
+    )]
     pub(crate) stream_timeout: Duration,
     #[serde(
         deserialize_with = "crate::duration::deserialize",
@@ -626,6 +629,15 @@ impl DmrConfig {
         Destination::new(call_type, self.talkgroup.as_u32())
             .expect("Talkgroup and SubscriberId share the non-zero 24-bit range")
     }
+}
+
+/// Lost-terminator safeguard: an RX call whose voice stops this long
+/// without a terminator ends and unkeys FM.  Matches MMDVMHost's DMR
+/// network watchdog (`DMRSlot` `m_networkWatchdog`, 1.5 s): well past
+/// network jitter and the 360 ms `STREAM_LOCK`, short enough that a
+/// lost terminator barely extends the FM over.
+fn default_stream_timeout() -> Duration {
+    Duration::from_millis(1500)
 }
 
 /// Stuck-key safeguard for FM-side PTT that never releases: on
@@ -1037,7 +1049,6 @@ slot = 1
 talkgroup = 9
 call_type = "group"
 hang_time = "500ms"
-stream_timeout = "5s"
 
 [network]
 profile = "brandmeister"
@@ -1101,6 +1112,7 @@ keepalive_missed_limit = 3
         assert_eq!(cfg.dmr.slot, Slot::One);
         assert_eq!(cfg.dmr.talkgroup.as_u32(), 9);
         assert!(matches!(cfg.dmr.gateway, GatewayMode::Both));
+        assert_eq!(cfg.dmr.stream_timeout, default_stream_timeout());
     }
 
     #[test]
