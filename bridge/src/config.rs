@@ -18,6 +18,7 @@ use ambe::spec::NeuralStep;
 use ambe::spec::ThumbDvSpec;
 
 use dmr_types::ColorCode;
+use dmr_types::Destination;
 use dmr_types::DmrId;
 use dmr_types::Slot;
 use dmr_types::SubscriberId;
@@ -613,6 +614,19 @@ pub(crate) struct DmrConfig {
     pub(crate) tx_lockout_max: Duration,
 }
 
+impl DmrConfig {
+    /// TX call target: `talkgroup` is the talkgroup of a group call or
+    /// the addressee subscriber ID of a private call.
+    pub(crate) fn destination(&self) -> Destination {
+        let call_type = match self.call_type {
+            CallType::Group => dmr_types::CallType::Group,
+            CallType::Private => dmr_types::CallType::Unit,
+        };
+        Destination::new(call_type, self.talkgroup.as_u32())
+            .expect("Talkgroup and SubscriberId share the non-zero 24-bit range")
+    }
+}
+
 /// Stuck-key safeguard for FM-side PTT that never releases: on
 /// expiry the TX call ends and TX stays locked out until the FM side
 /// unkeys or goes idle for `fm_idle_timeout`.
@@ -1086,6 +1100,21 @@ keepalive_missed_limit = 3
         assert_eq!(cfg.dmr.slot, Slot::One);
         assert_eq!(cfg.dmr.talkgroup.as_u32(), 9);
         assert!(matches!(cfg.dmr.gateway, GatewayMode::Both));
+    }
+
+    #[test]
+    fn destination_follows_call_type() {
+        let cfg = parse(MINIMAL).unwrap();
+        assert_eq!(
+            cfg.dmr.destination(),
+            Destination::Group(Talkgroup::try_from(9).unwrap())
+        );
+        let private = MINIMAL.replace(r#"call_type = "group""#, r#"call_type = "private""#);
+        let cfg = parse(&private).unwrap();
+        assert_eq!(
+            cfg.dmr.destination(),
+            Destination::Unit(SubscriberId::try_from(9).unwrap())
+        );
     }
 
     #[test]

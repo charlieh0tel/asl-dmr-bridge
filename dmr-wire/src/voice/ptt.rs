@@ -34,7 +34,6 @@ use crate::audio::AudioFrame;
 use crate::bptc::build_data_burst;
 use crate::bptc::build_voice_lc;
 use crate::bptc::build_voice_lc_body;
-use crate::dmrd::CallType;
 use crate::dmrd::Dmrd;
 use crate::dmrd::FrameType;
 use crate::dmrd::PACKET_SIZE;
@@ -225,13 +224,13 @@ impl StatsEmitter {
         &self,
         dir: CallDirection,
         src_id: dmr_types::SubscriberId,
-        dst_id: u32,
+        destination: dmr_types::Destination,
         slot: dmr_types::Slot,
     ) {
         self.send(StatsEvent::CallStart {
             dir,
             src_id,
-            dst_id,
+            destination,
             slot,
         });
     }
@@ -371,14 +370,6 @@ impl PttMachine {
     /// DMRD packet.  Drops on full channel; metadata is best-effort
     /// and must never backpressure voice.
     fn emit_call_metadata(&self, pkt: &Dmrd) {
-        // src_id is already a SubscriberId (validated at parse).  dst_id
-        // is the wire u32; convert to Talkgroup for the metadata event,
-        // skip emission if it's outside Talkgroup range (best-effort).
-        let dmr_id = pkt.src_id;
-        let Ok(tg) = dmr_types::Talkgroup::try_from(pkt.dst_id) else {
-            debug!(dst_id = pkt.dst_id, "skipping metadata: invalid dst_id");
-            return;
-        };
         let (call, name) = match self.callsign_lookup.as_ref().and_then(|f| f(pkt.src_id)) {
             Some((c, n)) => {
                 let call = if c.is_empty() { None } else { Some(c) };
@@ -388,8 +379,8 @@ impl PttMachine {
             None => (None, None),
         };
         let meta = CallMetadata {
-            dmr_id,
-            tg,
+            dmr_id: pkt.src_id,
+            destination: pkt.destination,
             slot: pkt.slot,
             cc: self.config.color_code,
             call,
@@ -402,11 +393,6 @@ impl PttMachine {
     /// metadata at end of call.  Drops on full channel.
     fn emit_clear_metadata(&self) {
         let _ = self.metadata_tx.try_send(MetaEvent::Clear);
-    }
-
-    /// `true` if the configured call_type is a group call.
-    fn is_group_call(&self) -> bool {
-        matches!(self.config.call_type, CallType::Group)
     }
 
     /// Take the current PTT state by value, leaving `Idle` in its
@@ -570,8 +556,12 @@ impl PttMachine {
     /// detection: `None` for a header (its seq is no baseline),
     /// `Some` for an implicit start on a voice burst.
     fn start_rx_call(&mut self, pkt: &Dmrd, last_seq: Option<u8>) {
-        self.stats
-            .call_start(CallDirection::DmrToFm, pkt.src_id, pkt.dst_id, pkt.slot);
+        self.stats.call_start(
+            CallDirection::DmrToFm,
+            pkt.src_id,
+            pkt.destination,
+            pkt.slot,
+        );
         self.on_ptt_up();
         self.warm_decoder_cache();
         self.on_rx_call_start(pkt.stream_id);
@@ -641,11 +631,9 @@ impl PttMachine {
     // --- TX burst builders ---
 
     fn build_tx_header(&self, tx: &mut TxCall) -> [u8; PACKET_SIZE] {
-        let group = self.is_group_call();
         let lc = build_voice_lc(
-            group,
-            self.config.talkgroup.as_u32(),
-            self.config.src_id.as_u32(),
+            self.config.destination,
+            self.config.src_id,
             DATA_TYPE_VOICE_HEADER,
         );
         let burst = build_data_burst(
@@ -667,11 +655,9 @@ impl PttMachine {
     }
 
     fn build_tx_terminator(&self, tx: &mut TxCall) -> [u8; PACKET_SIZE] {
-        let group = self.is_group_call();
         let lc = build_voice_lc(
-            group,
-            self.config.talkgroup.as_u32(),
-            self.config.src_id.as_u32(),
+            self.config.destination,
+            self.config.src_id,
             DATA_TYPE_VOICE_TERMINATOR,
         );
         let burst = build_data_burst(
@@ -961,7 +947,7 @@ impl PttMachine {
                 info!(
                     stream_id = %pkt.stream_id,
                     src_id = pkt.src_id.as_u32(),
-                    dst_id = pkt.dst_id,
+                    dst_id = pkt.destination.as_u32(),
                     "RX header"
                 );
                 check_voice_lc(pkt);
@@ -1170,12 +1156,7 @@ impl PttMachine {
             // Compute embedded LC fragments from the 72-bit LC body
             // (PF+FLCO+FID+opts+dst+src, no RS parity -- embedded LCs
             // carry a 5-bit CRC instead).
-            let group = self.is_group_call();
-            let lc_body = build_voice_lc_body(
-                group,
-                self.config.talkgroup.as_u32(),
-                self.config.src_id.as_u32(),
-            );
+            let lc_body = build_voice_lc_body(self.config.destination, self.config.src_id);
             let voice_fragments = build_fragments(&lc_body);
 
             // Build the LC rotation: voice LC first (so the receiving
@@ -1204,7 +1185,7 @@ impl PttMachine {
             self.stats.call_start(
                 CallDirection::FmToDmr,
                 self.config.src_id,
-                self.config.talkgroup.as_u32(),
+                self.config.destination,
                 self.config.slot,
             );
             let hdr = self.build_tx_header(&mut tx);
