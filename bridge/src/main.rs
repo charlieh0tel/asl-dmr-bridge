@@ -2,6 +2,7 @@ mod audio;
 mod brandmeister_provision;
 mod cli;
 mod config;
+mod duration;
 mod homebrew_client;
 mod network;
 mod stats;

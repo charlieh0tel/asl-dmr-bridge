@@ -155,17 +155,17 @@ pub(crate) struct GainConfig {
 pub(crate) struct AgcConfig {
     pub(crate) enabled: bool,
     pub(crate) target_dbfs: f32,
-    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
+    #[serde(deserialize_with = "crate::duration::deserialize")]
     pub(crate) attack: Duration,
-    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
+    #[serde(deserialize_with = "crate::duration::deserialize")]
     pub(crate) release: Duration,
     /// Gain-smoother time constant for cutting gain (signal louder
     /// than target).  Cascaded after the envelope's `attack`.
-    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
+    #[serde(deserialize_with = "crate::duration::deserialize")]
     pub(crate) gain_attack: Duration,
     /// Gain-smoother time constant for restoring gain (signal quieter
     /// than target).  Cascaded after the envelope's `release`.
-    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
+    #[serde(deserialize_with = "crate::duration::deserialize")]
     pub(crate) gain_release: Duration,
     pub(crate) max_gain_db: f32,
     /// Short-term RMS level below which gain freezes; reopens 3 dB
@@ -224,7 +224,7 @@ pub(crate) struct LimiterConfig {
     /// Output ceiling in dBFS; values above 0 act as 0.
     pub(crate) ceiling_dbfs: f32,
     /// Time constant for gain reduction recovering toward unity.
-    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
+    #[serde(deserialize_with = "crate::duration::deserialize")]
     pub(crate) release: Duration,
 }
 
@@ -255,7 +255,7 @@ pub(crate) struct LimiterSection {
 pub(crate) struct StatsConfig {
     /// Period for the cumulative-counters heartbeat log.  `0s` disables
     /// the heartbeat entirely (per-call lines still emit).
-    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
+    #[serde(deserialize_with = "crate::duration::deserialize")]
     pub(crate) heartbeat_interval: Duration,
     /// When true, a heartbeat tick that saw zero new frames in either
     /// direction since the previous tick is suppressed.  Predictable
@@ -264,11 +264,11 @@ pub(crate) struct StatsConfig {
     /// Per-call summary lines below this duration are suppressed.
     /// Cumulative counters still see the call's frames + drops.
     /// Filters out PTT-tap noise.
-    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
+    #[serde(deserialize_with = "crate::duration::deserialize")]
     pub(crate) min_call_log_duration: Duration,
     /// Period for the delta-counters rollup log.  Logs calls, frames,
     /// and drops per direction since the previous rollup.  `0s` disables.
-    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
+    #[serde(deserialize_with = "crate::duration::deserialize")]
     pub(crate) summary_interval: Duration,
 }
 
@@ -312,7 +312,7 @@ pub(crate) struct BrandmeisterApiConfig {
     /// repeats `provision` on each tick, so SelfCare edits made
     /// while the bridge is up get corrected on the next pass.
     #[serde(
-        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required",
+        deserialize_with = "crate::duration::deserialize",
         default = "default_bm_reconcile_interval"
     )]
     pub(crate) reconcile_interval: Duration,
@@ -371,7 +371,7 @@ pub(crate) struct PeerConfig {
     /// stays in place, so a transient corruption can't blank out
     /// callsign enrichment.
     #[serde(
-        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required",
+        deserialize_with = "crate::duration::deserialize",
         default = "default_subscriber_refresh_interval"
     )]
     pub(crate) subscriber_refresh_interval: Duration,
@@ -552,22 +552,22 @@ pub(crate) struct DmrConfig {
     pub(crate) slot: Slot,
     pub(crate) talkgroup: Talkgroup,
     pub(crate) call_type: CallType,
-    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
+    #[serde(deserialize_with = "crate::duration::deserialize")]
     pub(crate) hang_time: Duration,
-    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
+    #[serde(deserialize_with = "crate::duration::deserialize")]
     pub(crate) stream_timeout: Duration,
     #[serde(
-        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required",
+        deserialize_with = "crate::duration::deserialize",
         default = "default_tx_timeout"
     )]
     pub(crate) tx_timeout: Duration,
     #[serde(
-        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required",
+        deserialize_with = "crate::duration::deserialize",
         default = "default_fm_idle_timeout"
     )]
     pub(crate) fm_idle_timeout: Duration,
     #[serde(
-        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required",
+        deserialize_with = "crate::duration::deserialize",
         default = "default_tx_lockout_max"
     )]
     pub(crate) tx_lockout_max: Duration,
@@ -621,7 +621,7 @@ pub(crate) struct NetworkConfig {
     /// (mode 0600) and reference it from the config.
     #[serde(default)]
     pub(crate) password_file: Option<PathBuf>,
-    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required")]
+    #[serde(deserialize_with = "crate::duration::deserialize")]
     pub(crate) keepalive_interval: Duration,
     pub(crate) keepalive_missed_limit: u32,
 }
@@ -1014,6 +1014,7 @@ keepalive_missed_limit = 3
             ("180s", Duration::from_secs(180)),
             ("12h", Duration::from_secs(12 * 3600)),
             ("1h 30m", Duration::from_secs(90 * 60)),
+            ("1d", Duration::from_secs(24 * 3600)),
         ];
         for (text, expected) in cases {
             let config = MINIMAL.replace(
@@ -1023,6 +1024,12 @@ keepalive_missed_limit = 3
             let cfg = parse(&config).unwrap_or_else(|e| panic!("{text}: {e}"));
             assert_eq!(cfg.dmr.hang_time, expected, "{text}");
         }
+    }
+
+    #[test]
+    fn parse_shipped_example() {
+        let text = include_str!("../../config.example.toml");
+        parse(text).expect("config.example.toml parses");
     }
 
     #[test]
