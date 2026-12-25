@@ -614,6 +614,13 @@ session would drop on missed pongs.  Each drop is counted as
 per-direction frame `drops` (a dropped mid-stream voice packet is
 also counted there, via the RX seq gap it leaves).
 
+Inbound DMRD that fails to parse (e.g. dst_id 0, voice sequence past
+F) is counted as `dmrd_parse_errors` in the heartbeat / summary.  A
+misbehaving peer can send it at the full packet rate, so the "DMRD
+parse error" warn fires on the first one and then at most once per
+`PARSE_ERROR_LOG_INTERVAL` (60 s), with the count suppressed since
+the previous warn.
+
 The audio-tx side uses `mpsc::Sender::try_reserve_many` to reserve
 all three voice-burst slots atomically: a partial burst would
 produce an audible 20 ms gap mid-60 ms, so we drop the whole burst

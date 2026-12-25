@@ -139,6 +139,9 @@ pub enum StatsEvent {
     /// voice packet mid-stream also shows up as an RX seq gap, which
     /// the voice task reports as `Drop` frames.
     DmrdInDrop,
+    /// One inbound DMRD packet that failed to parse (e.g. dst_id 0,
+    /// voice sequence past F) and was discarded.
+    DmrdParseError,
 }
 
 #[cfg(test)]
