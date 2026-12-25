@@ -446,7 +446,9 @@ TxTail block RX.
 
 **ASL3 -> DMR** (`on_usrp`):
 - USRP `keyup=1` in Idle: create TxCall (new stream_id, precomputed
-  embedded LC fragments), send voice LC header DMRD, buffer first PCM.
+  embedded LC fragments), send `TX_HEADERS` (3, as BrandMeister
+  sends) voice LC header DMRDs back to back so one lost UDP packet
+  still leaves a header, buffer first PCM.
 - In Tx: append PCM; every 3 frames, encode to AMBE, assemble burst
   with SYNC (burst A) or EMB-with-LC-fragment (bursts B-E) or null
   EMB (burst F), send DMRD.
