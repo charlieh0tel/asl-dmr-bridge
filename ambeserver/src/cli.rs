@@ -8,7 +8,8 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:2460";
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub(crate) enum Backend {
     /// Relay to a ThumbDV (or any DVSI AMBE-3000R) over serial.
-    ThumbDV,
+    #[value(alias = "thumb-dv")]
+    Thumbdv,
     /// In-process software vocoder via the dynarmic-emulated MD380
     /// firmware.
     Dynarmic,
@@ -24,7 +25,7 @@ pub(crate) enum Backend {
 )]
 pub(crate) struct Args {
     /// Vocoder backend.
-    #[arg(long, value_enum, default_value_t = Backend::ThumbDV)]
+    #[arg(long, value_enum, default_value_t = Backend::Thumbdv)]
     pub(crate) backend: Backend,
     /// Serial device path (e.g. /dev/ttyUSB0).  Required when
     /// `--backend thumbdv`.  Empty is a usage error (exit 2) so an
@@ -56,5 +57,19 @@ mod tests {
             .err()
             .expect("empty --serial must be rejected");
         assert_eq!(err.exit_code(), 2);
+    }
+
+    /// `--backend thumbdv` is the documented spelling and must make
+    /// `--serial` required; `thumb-dv` (the old clap-derived name)
+    /// still parses.
+    #[test]
+    fn thumbdv_backend_requires_serial() {
+        let err = Args::try_parse_from(["ambeserver", "--backend", "thumbdv"])
+            .err()
+            .expect("--serial required");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        let args = Args::try_parse_from(["ambeserver", "--backend", "thumb-dv", "--serial", "x"])
+            .expect("alias parses");
+        assert!(matches!(args.backend, Backend::Thumbdv));
     }
 }
