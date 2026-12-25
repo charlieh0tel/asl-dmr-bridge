@@ -14,7 +14,7 @@ than the input.
 cargo build --release -p ambe-tool --features thumbdv,dynarmic,neural
 ambe-tool encode --encoder dynarmic --in audio.wav --out utt.ambe
 ambe-tool encode --encoder dynarmic --out-format bin --in audio.wav --out utt.bin
-ambe-tool decode --decoder neural --decoder-model-dir /path/to/model-dir --decoder-weights-dir /path/to/weights --in utt.ambe --out decoded.wav
+ambe-tool decode --decoder neural --decoder-model-dir /path/to/decoder-dir --in utt.ambe --out decoded.wav
 ambe-tool decode --decoder dynarmic --in-format bin --in utt.bin --out decoded.wav
 ambe-tool roundtrip --encoder thumbdv --decoder dynarmic --in audio.wav --out rt.wav
 ```
@@ -25,7 +25,8 @@ Backend flags (shared with the bridge's `[vocoder]` defaults via
 `--encoder-model` (neural encoder ONNX file), `--decoder-step`
 (`native-gru` default, or `onnx`), `--decoder-model-dir` (directory with
 `decoder_frame.onnx`, plus `decoder_step.onnx` for `onnx`),
-`--decoder-weights-dir` (GRU weights; required for `native-gru`),
+`--decoder-weights-dir` (GRU weights for `native-gru`; defaults to
+`--decoder-model-dir`, as the bundled decoder directories hold both),
 `--sample-temperature` (default 0.7).  `roundtrip` also takes
 `--encoder-serial` / `--encoder-ambeserver` / `--decoder-serial` /
 `--decoder-ambeserver` per-side overrides.
