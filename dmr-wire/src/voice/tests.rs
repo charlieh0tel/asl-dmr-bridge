@@ -1172,12 +1172,14 @@ fn assert_one_per_slot(out: &[Timed]) {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn tx_headers_paced_then_voice_follows_last_header() {
-    // Keyed FM for 6 bursts: the headers take slots 0-2 and voice
-    // follows from slot 3, one burst per slot, none lost.
+    // Keyed FM for 6 bursts: the headers take slots 0-2; voice held
+    // behind them goes right after the last one, later voice as soon
+    // as it is encoded.  None lost, all in seq order.
     const BURSTS: u32 = 6;
     let (mut m, _audio_rx, mut rx, _metadata_rx) = make_machine();
-    let frames = BURSTS * u32::try_from(FRAMES_PER_BURST).unwrap();
-    let until = BURST_INTERVAL * (u32::try_from(TX_HEADERS).unwrap() + BURSTS);
+    let per_burst = u32::try_from(FRAMES_PER_BURST).unwrap();
+    let frames = BURSTS * per_burst;
+    let until = BURST_INTERVAL * BURSTS;
     let out = run_paced(&mut m, &mut rx, frames, None, until).await;
     assert_eq!(
         out.len(),
@@ -1188,7 +1190,16 @@ async fn tx_headers_paced_then_voice_follows_last_header() {
     assert!(headers.iter().all(|(_, d)| is_header(d)));
     assert!(voice.iter().all(|(_, d)| is_voice_burst(d)));
     assert_eq!(voice[0].1.burst, Burst::VoiceSync);
-    assert_one_per_slot(&out);
+    assert_one_per_slot(headers);
+    let last_header = headers[TX_HEADERS - 1].0;
+    for (k, (at, _)) in (0u32..).zip(voice) {
+        // Burst k is encoded when its last FM frame arrives.
+        let ready = FM_FRAME * (per_burst * (k + 1) - 1);
+        assert_eq!(*at, ready.max(last_header), "voice burst {k}");
+    }
+    for (i, (_, d)) in out.iter().enumerate() {
+        assert_eq!(usize::from(d.seq), i, "seq order");
+    }
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1251,17 +1262,20 @@ async fn network_reset_during_headers_drops_queued_packets() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_voice_backlog_bounded() {
-    // FM audio far faster than real time: bursts past the backlog
-    // are dropped rather than queued.
+    // FM audio far faster than real time: past the backlog the
+    // oldest held bursts are dropped, so the newest go out.
     let (mut m, _audio_rx, mut rx, _metadata_rx) = make_machine();
     for _ in 0..FRAMES_PER_BURST * (TX_VOICE_BACKLOG + 2) {
         m.on_audio(&voice_audio()).await;
     }
     release_paced(&mut m).await;
-    let voice = std::iter::from_fn(|| rx.try_recv())
+    let voice: Vec<_> = std::iter::from_fn(|| rx.try_recv())
         .filter(|o| matches!(o, Outbound::Voice(_)))
-        .count();
-    assert_eq!(voice, TX_VOICE_BACKLOG);
+        .map(|o| Dmrd::parse(o.packet()).unwrap())
+        .collect();
+    assert_eq!(voice.len(), TX_VOICE_BACKLOG);
+    // Bursts A and B were dropped; C is the oldest kept.
+    assert_eq!(voice[0].burst, Burst::Voice(VoiceSeq::C));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

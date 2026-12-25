@@ -56,6 +56,6 @@ metadata misread, or a tract op-coverage gap on a non-trivial path
 in the graph.
 
 Both sides emit bits in mbelib `ambe_d[]` order. The Rust harness side
-uses `dmr_wire::voice_channel::channel_decode` + `permute_chip_to_mbelib`
+uses `ambe::voice_channel::channel_decode` + `permute_chip_to_mbelib`
 (or a test-only shortcut that returns the pre-channel-coded bits) to
 recover 49 bits in mbelib order for comparison.
