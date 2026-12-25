@@ -449,11 +449,25 @@ TxTail block RX.
 **ASL3 -> DMR** (`on_usrp`):
 - USRP `keyup=1` in Idle: create TxCall (new stream_id, precomputed
   embedded LC fragments), send `TX_HEADERS` (3, as BrandMeister
-  sends) voice LC header DMRDs back to back so one lost UDP packet
-  still leaves a header, buffer first PCM.
+  sends) voice LC header DMRDs so one lost UDP packet still leaves a
+  header, buffer first PCM.
+- TX pacing (`TxPacer`): every TX packet goes out in order, at most
+  one per `BURST_INTERVAL` (60 ms, one burst slot), as a radio keys
+  them on air.  The headers take slots 0-2 and the first voice burst
+  follows the last header, so voice runs ~140 ms behind (the first
+  burst is ready at 40 ms, sent at 180 ms) for the rest of the call;
+  a packet whose slot has come with nothing queued goes at once.
+  This matches MMDVMHost (`DMRSlot.cpp`): on a header it queues
+  `NO_HEADERS_DUPLEX` (3) copies into the modem's slot queue ahead
+  of the voice (`writeQueueRF` / `writeQueueNet`), and the modem
+  sends one per slot; RF-originated headers reach the network one
+  per slot as the radio sends them (`writeNetworkRF`).  The
+  terminator stays single.  At most `TX_VOICE_BACKLOG` (6) voice
+  bursts wait; past that a new burst is dropped, so an FM audio
+  backlog cannot grow latency without bound.
 - In Tx: append PCM; every 3 frames, encode to AMBE, assemble burst
   with SYNC (burst A) or EMB-with-LC-fragment (bursts B-E) or null
-  EMB (burst F), send DMRD.  With a Talker Alias configured, the
+  EMB (burst F), pace DMRD.  With a Talker Alias configured, the
   embedded LC alternates voice LC with each TA LC in turn (V, H, V,
   B1, V, B2, V, B3): the voice LC, which late entry needs, airs
   every other superframe (720 ms) whatever the alias length.
@@ -461,9 +475,11 @@ TxTail block RX.
   then any encoder lookahead tail (`Encoder::flush`) as further bursts
   padded with the AMBE silence frame, build the voice terminator, and
   enter TxTail.  Every TX end (unkey, FM idle, TX timeout) does this.
-- In TxTail: `on_timeout` releases one packet per `BURST_INTERVAL`
-  (60 ms), starting one interval after the last burst sent, so the
-  tail reaches BM at on-air rate; the terminator goes last, then Idle.
+- In TxTail: the call's pacer carries on, so anything still queued
+  (headers, voice), then the flushed bursts, then the terminator go
+  one per `BURST_INTERVAL`, starting one interval after the last
+  packet sent, and the tail reaches BM at on-air rate; the
+  terminator goes last, then Idle.
   Keyed FM audio during TxTail releases the rest unpaced and starts
   the next call (no audio dropped).  On shutdown the tail is released
   unpaced so the bounded drains finish.  A Homebrew session reset
