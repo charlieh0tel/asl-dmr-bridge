@@ -1,5 +1,8 @@
+//! Per-network Homebrew session details: the RPTC config packet each
+//! `[network] profile` sends.
+
+use crate::config::Network;
 use crate::config::RuntimeConfig;
-use crate::network::NetworkProfile;
 use dmr_wire::homebrew::RptcConfig;
 use dmr_wire::homebrew::rptc;
 
@@ -17,34 +20,38 @@ const DEFAULT_TX_POWER: &str = "01";
 const DEFAULT_LOCATION: &str = "";
 const DEFAULT_DESCRIPTION: &str = "asl-dmr-bridge";
 
-pub(crate) struct Brandmeister;
-
 /// Return `value` if non-empty, otherwise `default`.
 fn or_default<'a>(value: &'a str, default: &'a str) -> &'a str {
     if value.is_empty() { default } else { value }
 }
 
-impl NetworkProfile for Brandmeister {
-    fn config_packet(&self, config: &RuntimeConfig) -> Vec<u8> {
-        let r = &config.peer;
-        rptc(&RptcConfig {
-            repeater_id: r.dmr_id,
-            callsign: &r.callsign,
-            rx_freq: r.rx_freq,
-            tx_freq: r.tx_freq,
-            tx_power: or_default(&r.tx_power, DEFAULT_TX_POWER),
-            color_code: r.color_code,
-            latitude: r.latitude,
-            longitude: r.longitude,
-            height: r.height,
-            location: or_default(&r.location, DEFAULT_LOCATION),
-            description: or_default(&r.description, DEFAULT_DESCRIPTION),
-            slot: config.dmr.slot,
-            url: &r.url,
-            software_id: SOFTWARE_ID,
-            package_id: PACKAGE_ID,
-        })
+/// Build the RPTC config packet (tag + payload) for `config`'s
+/// network profile.
+pub(crate) fn config_packet(config: &RuntimeConfig) -> Vec<u8> {
+    match config.network.profile {
+        Network::Brandmeister => brandmeister_config_packet(config),
     }
+}
+
+fn brandmeister_config_packet(config: &RuntimeConfig) -> Vec<u8> {
+    let r = &config.peer;
+    rptc(&RptcConfig {
+        repeater_id: r.dmr_id,
+        callsign: &r.callsign,
+        rx_freq: r.rx_freq,
+        tx_freq: r.tx_freq,
+        tx_power: or_default(&r.tx_power, DEFAULT_TX_POWER),
+        color_code: r.color_code,
+        latitude: r.latitude,
+        longitude: r.longitude,
+        height: r.height,
+        location: or_default(&r.location, DEFAULT_LOCATION),
+        description: or_default(&r.description, DEFAULT_DESCRIPTION),
+        slot: config.dmr.slot,
+        url: &r.url,
+        software_id: SOFTWARE_ID,
+        package_id: PACKAGE_ID,
+    })
 }
 
 #[cfg(test)]
@@ -115,7 +122,7 @@ mod tests {
         // Each ASCII span below is a single field (callsign, rx_freq,
         // tx_freq, tx_power, color_code, lat, lon, height, location,
         // description, slots, url, software_id, package_id).
-        let pkt = Brandmeister.config_packet(&full_config());
+        let pkt = config_packet(&full_config());
         let mut expected: Vec<u8> = Vec::new();
         expected.extend_from_slice(b"RPTC");
         expected.extend_from_slice(&[0x00, 0x12, 0xD6, 0x87]); // dmr_id 1234567 BE
