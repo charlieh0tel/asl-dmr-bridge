@@ -1075,25 +1075,24 @@ impl PttMachine {
             return;
         }
 
-        if !frame.keyup {
-            if self.tx_lockout.take().is_some() {
-                info!("TX lockout cleared by unkey");
+        let audio = match frame {
+            AudioFrame::Voice { samples, .. } => *samples,
+            AudioFrame::Unkey { .. } => {
+                if self.tx_lockout.take().is_some() {
+                    info!("TX lockout cleared by unkey");
+                }
+                // Unkey: if we were TX'ing, flush + terminator.  Stray
+                // unkey while in Rx/RxHang/Idle is a no-op and must NOT
+                // clobber state.
+                if matches!(self.state, PttState::Tx(_)) {
+                    let PttState::Tx(tx) = self.take_state() else {
+                        unreachable!("just matched Tx");
+                    };
+                    self.state =
+                        PttState::TxTail(self.end_tx_call(tx, TerminationReason::Normal).await);
+                }
+                return;
             }
-            // Unkey: if we were TX'ing, flush + terminator.  Stray
-            // unkey while in Rx/RxHang/Idle is a no-op and must NOT
-            // clobber state.
-            if matches!(self.state, PttState::Tx(_)) {
-                let PttState::Tx(tx) = self.take_state() else {
-                    unreachable!("just matched Tx");
-                };
-                self.state =
-                    PttState::TxTail(self.end_tx_call(tx, TerminationReason::Normal).await);
-            }
-            return;
-        }
-
-        let Some(audio) = frame.samples.as_ref().copied() else {
-            return;
         };
 
         let now = Instant::now();

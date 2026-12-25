@@ -243,18 +243,34 @@ fn silence_active_rx(m: &mut PttMachine) {
 }
 
 fn voice_audio() -> AudioFrame {
-    AudioFrame {
-        keyup: true,
-        samples: Some([1000i16; PCM_SAMPLES]),
+    AudioFrame::Voice {
+        samples: [1000i16; PCM_SAMPLES],
         dmr_stream_id: None,
     }
 }
 
 fn unkey_audio() -> AudioFrame {
-    AudioFrame {
-        keyup: false,
-        samples: None,
+    AudioFrame::Unkey {
         dmr_stream_id: None,
+    }
+}
+
+fn is_voice(f: &AudioFrame) -> bool {
+    matches!(f, AudioFrame::Voice { .. })
+}
+
+fn stream_of(f: &AudioFrame) -> Option<StreamId> {
+    match f {
+        AudioFrame::Voice { dmr_stream_id, .. } | AudioFrame::Unkey { dmr_stream_id } => {
+            *dmr_stream_id
+        }
+    }
+}
+
+fn samples_of(f: &AudioFrame) -> Option<PcmFrame> {
+    match f {
+        AudioFrame::Voice { samples, .. } => Some(*samples),
+        AudioFrame::Unkey { .. } => None,
     }
 }
 
@@ -324,7 +340,7 @@ async fn rx_voice_produces_usrp() {
     let mut count = 0;
     while let Ok(frame) = audio_rx.try_recv() {
         count += 1;
-        let samples = frame.samples.expect("voice frame must carry PCM samples");
+        let samples = samples_of(&frame).expect("voice frame must carry PCM samples");
         assert!(
             samples.iter().all(|&s| s == 1000),
             "frame {count} samples don't match StubVocoder output: {:?}...",
@@ -533,8 +549,8 @@ async fn rx_stream_change_emits_unkey_for_prior_stream() {
     let (mut m, mut audio_rx, _dmrd_out_rx, _metadata_rx) = make_machine();
     m.on_dmrd(&voice_dmrd(0x111)).await;
     while let Ok(f) = audio_rx.try_recv() {
-        assert_eq!(f.dmr_stream_id, Some(StreamId::from(0x111)));
-        assert!(f.keyup);
+        assert_eq!(stream_of(&f), Some(StreamId::from(0x111)));
+        assert!(is_voice(&f));
     }
     silence_active_rx(&mut m);
     m.on_dmrd(&voice_dmrd(0x222)).await;
@@ -542,13 +558,13 @@ async fn rx_stream_change_emits_unkey_for_prior_stream() {
         .try_recv()
         .expect("expected unkey for prior stream");
     assert!(
-        !unkey.keyup,
+        !is_voice(&unkey),
         "first frame after stream change must be unkey"
     );
-    assert_eq!(unkey.dmr_stream_id, Some(StreamId::from(0x111)));
+    assert_eq!(stream_of(&unkey), Some(StreamId::from(0x111)));
     let next = audio_rx.try_recv().expect("expected new-stream voice");
-    assert!(next.keyup);
-    assert_eq!(next.dmr_stream_id, Some(StreamId::from(0x222)));
+    assert!(is_voice(&next));
+    assert_eq!(stream_of(&next), Some(StreamId::from(0x222)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -727,13 +743,13 @@ fn assert_tail_precedes_unkey(audio_rx: &mut mpsc::Receiver<AudioFrame>, stream_
     let frames: Vec<_> = std::iter::from_fn(|| audio_rx.try_recv().ok()).collect();
     let unkey = frames
         .iter()
-        .position(|f| !f.keyup && f.dmr_stream_id == Some(StreamId::from(stream_id)))
+        .position(|f| !is_voice(f) && stream_of(f) == Some(StreamId::from(stream_id)))
         .expect("expected unkey");
     assert!(unkey >= TAIL_FRAMES, "tail missing before unkey");
     for f in &frames[unkey - TAIL_FRAMES..unkey] {
-        assert!(f.keyup);
-        assert_eq!(f.dmr_stream_id, Some(StreamId::from(stream_id)));
-        let samples = f.samples.expect("tail frame carries PCM");
+        assert!(is_voice(f));
+        assert_eq!(stream_of(f), Some(StreamId::from(stream_id)));
+        let samples = samples_of(f).expect("tail frame carries PCM");
         assert!(samples.iter().all(|&s| s == TAIL_SAMPLE), "not tail PCM");
     }
 }
@@ -843,9 +859,9 @@ async fn rx_gap_boundary_plays_out_decoder_tail() {
         TAIL_FRAMES + FRAMES_PER_BURST,
         "got {frames:?}"
     );
-    assert!(frames.iter().all(|f| f.keyup), "no unkey mid-stream");
+    assert!(frames.iter().all(is_voice), "no unkey mid-stream");
     for f in &frames[..TAIL_FRAMES] {
-        assert!(f.samples.unwrap().iter().all(|&s| s == TAIL_SAMPLE));
+        assert!(samples_of(f).unwrap().iter().all(|&s| s == TAIL_SAMPLE));
     }
 }
 
@@ -1059,7 +1075,7 @@ async fn rx_timeout_emits_unkey_and_enters_hang() {
     let _ = audio_rx.try_recv(); // drain anything from header
     m.on_timeout().await;
     let f = audio_rx.try_recv().expect("expected unkey on timeout");
-    assert!(!f.keyup);
+    assert!(!is_voice(&f));
     assert!(matches!(m.state, PttState::RxHang(_)));
 }
 
@@ -1392,7 +1408,7 @@ async fn rx_interleaved_streams_do_not_thrash() {
     assert!(
         frames
             .iter()
-            .all(|f| f.keyup && f.dmr_stream_id == Some(StreamId::from(0x51)))
+            .all(|f| is_voice(f) && stream_of(f) == Some(StreamId::from(0x51)))
     );
 }
 
@@ -1602,10 +1618,12 @@ async fn integration_full_rx_call() {
     // 3 voice frames from the voice burst + 1 unkey from terminator.
     assert_eq!(frames.len(), 4, "got {} frames", frames.len());
     assert!(
-        frames[..3].iter().all(|f| f.keyup && f.samples.is_some()),
+        frames[..3]
+            .iter()
+            .all(|f| is_voice(f) && samples_of(f).is_some()),
         "expected 3 voice frames"
     );
-    assert!(!frames[3].keyup, "expected final unkey");
+    assert!(!is_voice(&frames[3]), "expected final unkey");
 
     // No DMRD emitted in RX-only direction.
     assert!(rig.drain_dmrd_out().await.is_empty());
@@ -1649,7 +1667,7 @@ async fn integration_shutdown_in_rx_emits_unkey() {
     }
     // on_shutdown emits a single unkey when state is Rx.
     assert_eq!(tail.len(), 1);
-    assert!(!tail[0].keyup);
+    assert!(!is_voice(&tail[0]));
     let _ = tokio::time::timeout(Duration::from_secs(1), rig.handle).await;
 }
 
@@ -1871,5 +1889,5 @@ async fn cancel_flush_bounded_by_shutdown_drain() {
     // Tail abandoned, unkey still sent.
     let tail = drain_with_idle_timeout(&mut rig.audio_out).await;
     assert_eq!(tail.len(), 1, "got {tail:?}");
-    assert!(!tail[0].keyup);
+    assert!(!is_voice(&tail[0]));
 }

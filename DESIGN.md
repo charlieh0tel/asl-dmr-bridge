@@ -115,6 +115,11 @@ Voice payload: 160 x i16 = 320 bytes (20 ms at 8 kHz slin16).
 
 Unkey (PTT release): header-only packet with keyup=0, no audio payload.
 
+Between the USRP tasks and `voice_task`, `dmr_wire::audio::AudioFrame`
+is either `Voice` (one 20 ms PCM frame) or `Unkey`.  `rx_task` drops a
+header-only keyup: it carries no audio, and the first voice frame keys
+the call.
+
 No existing Rust crate implements this protocol. See `bridge/src/usrp.rs`.
 
 DMR->FM pacing: `tx_task` sends voice frames on an absolute 20 ms
