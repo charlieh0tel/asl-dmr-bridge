@@ -85,7 +85,7 @@ const SEQ_BEHIND: u8 = 128;
 const TRANSCODE_BUDGET: Duration = Duration::from_millis(20);
 
 /// Bursts in a DMR voice superframe.
-const SUPERFRAME_BURSTS: u32 = 6;
+pub(super) const SUPERFRAME_BURSTS: u32 = 6;
 
 /// While the active RX stream has been heard within this window,
 /// packets from any other stream are ignored rather than taking over
@@ -150,12 +150,12 @@ pub(crate) struct TxCall {
     /// end-of-call tail is paced from here.
     pub(crate) last_burst: Instant,
     /// Pre-encoded embedded-LC fragment sets cycled across
-    /// superframes.  At minimum one entry (the voice LC); when the
-    /// configured callsign fits as a Talker Alias header, a second
-    /// entry holds the TA fragments and the rotation alternates
-    /// voice / TA per superframe.  Each fragment-set has 4 entries
-    /// for voice bursts B-E.  Burst F uses LCSS=0 null EMB; burst A
-    /// carries the sync pattern.
+    /// superframes.  Without a Talker Alias, one entry: the voice LC.
+    /// With one, the voice LC alternates with each TA LC in turn (V,
+    /// H, V, B1, V, B2, V, B3), so the voice LC, which late entry
+    /// needs, airs every other superframe however long the alias.
+    /// Each fragment-set has 4 entries for voice bursts B-E.  Burst F
+    /// uses LCSS=0 null EMB; burst A carries the sync pattern.
     pub(crate) lc_rotation: Vec<[[u8; 4]; 4]>,
     /// Counts completed superframes since TX start (each superframe
     /// = 6 voice bursts).  Indexes `lc_rotation` so the consumed LC
@@ -1136,14 +1136,17 @@ impl PttMachine {
             let lc_body = build_voice_lc_body(self.config.destination, self.config.src_id);
             let voice_fragments = build_fragments(&lc_body);
 
-            // Build the LC rotation: voice LC first (so the receiving
-            // radio identifies the call before the TA), then optional
-            // talker-alias LCs (header + 0..=3 blocks).  TA disabled
-            // = single-entry vec, strict voice-LC behavior.
-            let mut lc_rotation = vec![voice_fragments];
-            for ta_bits in talker_alias::encode_talker_alias_lcs(&self.config.callsign) {
-                lc_rotation.push(build_fragments(&ta_bits));
-            }
+            // Voice LC first, so the receiving radio identifies the
+            // call before the TA.
+            let ta_lcs = talker_alias::encode_talker_alias_lcs(&self.config.callsign);
+            let lc_rotation = if ta_lcs.is_empty() {
+                vec![voice_fragments]
+            } else {
+                ta_lcs
+                    .iter()
+                    .flat_map(|ta_bits| [voice_fragments, build_fragments(ta_bits)])
+                    .collect()
+            };
 
             let mut tx = TxCall {
                 stream_id: new_stream_id(),

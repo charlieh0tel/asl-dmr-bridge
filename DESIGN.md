@@ -453,7 +453,10 @@ TxTail block RX.
   still leaves a header, buffer first PCM.
 - In Tx: append PCM; every 3 frames, encode to AMBE, assemble burst
   with SYNC (burst A) or EMB-with-LC-fragment (bursts B-E) or null
-  EMB (burst F), send DMRD.
+  EMB (burst F), send DMRD.  With a Talker Alias configured, the
+  embedded LC alternates voice LC with each TA LC in turn (V, H, V,
+  B1, V, B2, V, B3): the voice LC, which late entry needs, airs
+  every other superframe (720 ms) whatever the alias length.
 - USRP `keyup=0` in Tx: encode the partial burst with silence padding,
   then any encoder lookahead tail (`Encoder::flush`) as further bursts
   padded with the AMBE silence frame, build the voice terminator, and

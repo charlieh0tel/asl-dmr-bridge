@@ -3,8 +3,9 @@
 //! Embedded in voice bursts B-E alongside the regular voice LC,
 //! cycled across superframes so a receiving radio can display the
 //! talker's callsign in addition to (or instead of) the bare DMR
-//! ID.  Each superframe carries one LC body (voice LC, TA Header,
-//! or one TA Block) on a round-robin schedule.
+//! ID.  Each superframe carries one LC body: the voice LC every
+//! other superframe, the TA Header and TA Blocks in turn between
+//! (see `TxCall::lc_rotation`).
 //!
 //! 7-bit ASCII format only.  An alias up to `MAX_ALIAS_CHARS` chars
 //! is split across:
