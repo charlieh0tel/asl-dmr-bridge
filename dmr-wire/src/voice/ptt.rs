@@ -22,6 +22,7 @@ use dmr_events::StatsEvent;
 use dmr_events::TerminationReason;
 use dmr_types::AmbeFrame;
 use dmr_types::PcmFrame;
+use dmr_types::StreamId;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -100,7 +101,7 @@ const ENDED_STREAM_HOLDOFF: Duration = Duration::from_secs(2);
 
 /// An inbound DMR call being decoded to FM.
 pub(crate) struct RxCall {
-    pub(crate) stream_id: u32,
+    pub(crate) stream_id: StreamId,
     /// When the last voice burst arrived (call start until the
     /// first); drives `stream_timeout` and `STREAM_LOCK`.
     pub(super) last_voice: Instant,
@@ -132,7 +133,7 @@ impl TxLockout {
 }
 
 pub(crate) struct TxCall {
-    pub(crate) stream_id: u32,
+    pub(crate) stream_id: StreamId,
     dmrd_seq: u8,
     vseq: u8,
     pcm_buf: Vec<PcmFrame>,
@@ -163,7 +164,7 @@ type VoiceBurst = ([u8; PACKET_SIZE], [Duration; FRAMES_PER_BURST]);
 /// bursts and terminator are released one per `BURST_INTERVAL`, so
 /// the tail reaches the network at on-air rate rather than as a clump.
 pub(crate) struct TxTail {
-    stream_id: u32,
+    stream_id: StreamId,
     /// Encoded bursts still to queue: the silence-padded partial
     /// burst, then the encoder's lookahead tail.
     voice: VecDeque<VoiceBurst>,
@@ -177,7 +178,7 @@ pub(crate) struct TxTail {
 /// An RX stream that ended normally; its late packets are dropped
 /// until `until`.
 struct EndedRxStream {
-    stream_id: u32,
+    stream_id: StreamId,
     until: Instant,
 }
 
@@ -346,19 +347,19 @@ impl PttMachine {
     //     Strictly diagnostic concerns: vocoder reset stays in
     //     `on_ptt_up()` and is the caller's separate responsibility.
 
-    fn on_tx_call_start(&mut self, stream_id: u32) {
+    fn on_tx_call_start(&mut self, stream_id: StreamId) {
         self.diag.on_tx_start(stream_id);
     }
 
-    fn on_tx_call_end(&mut self, stream_id: u32) {
+    fn on_tx_call_end(&mut self, stream_id: StreamId) {
         self.diag.on_tx_end(stream_id);
     }
 
-    fn on_rx_call_start(&mut self, stream_id: u32) {
+    fn on_rx_call_start(&mut self, stream_id: StreamId) {
         self.diag.on_rx_start(stream_id);
     }
 
-    fn on_rx_call_end(&mut self, stream_id: u32) {
+    fn on_rx_call_end(&mut self, stream_id: StreamId) {
         self.diag.on_rx_end(stream_id);
     }
 
@@ -507,14 +508,14 @@ impl PttMachine {
 
     /// Play out the decoder's lookahead tail on `stream_id`.  Must run
     /// before the next `on_ptt_up`, whose reset discards the tail.
-    async fn flush_decoder_tail(&mut self, stream_id: u32) {
+    async fn flush_decoder_tail(&mut self, stream_id: StreamId) {
         let tail = self
             .run_codec("decoder flush", VocoderError::Decode, |c| {
                 c.decoder().flush()
             })
             .await
             .unwrap_or_else(|e| {
-                warn!(stream_id, "decoder flush: {e}");
+                warn!(stream_id = %stream_id, "decoder flush: {e}");
                 Vec::new()
             });
         for pcm in &tail {
@@ -533,7 +534,7 @@ impl PttMachine {
                     }
                 }
                 Err(_) => {
-                    warn!(stream_id, "audio tx channel full, dropping decoder tail");
+                    warn!(stream_id = %stream_id, "audio tx channel full, dropping decoder tail");
                     self.stats
                         .frames_dropped(CallDirection::DmrToFm, tail.len());
                 }
@@ -596,7 +597,7 @@ impl PttMachine {
             .as_ref()
             .is_some_and(|e| e.stream_id == pkt.stream_id && now < e.until)
         {
-            debug!(stream_id = pkt.stream_id, "RX ignoring ended stream");
+            debug!(stream_id = %pkt.stream_id, "RX ignoring ended stream");
             return RxRoute::Ignore;
         }
         let PttState::Rx(rx) = &self.state else {
@@ -609,13 +610,13 @@ impl PttMachine {
             pkt.frame_type == FrameType::DataSync && pkt.dtype_vseq == DATA_TYPE_VOICE_HEADER;
         if !header && now < rx.last_voice + STREAM_LOCK {
             debug!(
-                active = rx.stream_id,
-                other = pkt.stream_id,
+                active = %rx.stream_id,
+                other = %pkt.stream_id,
                 "RX ignoring other stream"
             );
             return RxRoute::Ignore;
         }
-        info!(old = rx.stream_id, new = pkt.stream_id, "RX stream change");
+        info!(old = %rx.stream_id, new = %pkt.stream_id, "RX stream change");
         let PttState::Rx(rx) = self.take_state() else {
             unreachable!("just matched Rx");
         };
@@ -706,7 +707,7 @@ impl PttMachine {
                     transcode_times[i] = t0.elapsed();
                     if transcode_times[i] > TRANSCODE_BUDGET {
                         warn!(
-                            stream_id = tx.stream_id,
+                            stream_id = %tx.stream_id,
                             elapsed_ms = transcode_times[i].as_millis(),
                             "fm_to_dmr encode over 20ms budget"
                         );
@@ -836,7 +837,7 @@ impl PttMachine {
         {
             Ok(tail) => tail,
             Err(e) => {
-                warn!(stream_id = tx.stream_id, "encoder flush: {e}");
+                warn!(stream_id = %tx.stream_id, "encoder flush: {e}");
                 return bursts;
             }
         };
@@ -880,7 +881,7 @@ impl PttMachine {
             return false;
         }
         info!(
-            stream_id = tail.stream_id,
+            stream_id = %tail.stream_id,
             reason = tail.reason.as_str(),
             "TX terminator"
         );
@@ -915,7 +916,7 @@ impl PttMachine {
         let stream_id = match self.take_state() {
             PttState::Tx(tx) => {
                 warn!(
-                    stream_id = tx.stream_id,
+                    stream_id = %tx.stream_id,
                     buffered_pcm = tx.pcm_buf.len(),
                     "Homebrew session reset during TX; restarting call on next audio"
                 );
@@ -923,7 +924,7 @@ impl PttMachine {
             }
             PttState::TxTail(tail) => {
                 warn!(
-                    stream_id = tail.stream_id,
+                    stream_id = %tail.stream_id,
                     "Homebrew session reset during TX tail; tail dropped"
                 );
                 tail.stream_id
@@ -958,7 +959,7 @@ impl PttMachine {
                     return;
                 };
                 info!(
-                    stream_id = pkt.stream_id,
+                    stream_id = %pkt.stream_id,
                     src_id = pkt.src_id.as_u32(),
                     dst_id = pkt.dst_id,
                     "RX header"
@@ -972,7 +973,7 @@ impl PttMachine {
                 let same_stream =
                     matches!(&self.state, PttState::Rx(rx) if rx.stream_id == pkt.stream_id);
                 if same_stream {
-                    info!(stream_id = pkt.stream_id, "RX terminator");
+                    info!(stream_id = %pkt.stream_id, "RX terminator");
                     check_voice_lc(pkt);
                     let PttState::Rx(rx) = self.take_state() else {
                         unreachable!("just matched Rx");
@@ -989,7 +990,7 @@ impl PttMachine {
                 match self.route_rx_stream(pkt).await {
                     RxRoute::Ignore => return,
                     RxRoute::Start => {
-                        debug!(stream_id = pkt.stream_id, "RX implicit start");
+                        debug!(stream_id = %pkt.stream_id, "RX implicit start");
                         self.start_rx_call(pkt, Some(pkt.seq));
                     }
                     RxRoute::Active => {
@@ -1002,7 +1003,7 @@ impl PttMachine {
                             let delta = pkt.seq.wrapping_sub(last.wrapping_add(1));
                             if delta >= SEQ_BEHIND {
                                 debug!(
-                                    stream_id = pkt.stream_id,
+                                    stream_id = %pkt.stream_id,
                                     seq = pkt.seq,
                                     last_seq = last,
                                     "RX dropping late or duplicate voice"
@@ -1044,7 +1045,7 @@ impl PttMachine {
                     Ok(p) => p,
                     Err(_) => {
                         warn!(
-                            stream_id = pkt.stream_id,
+                            stream_id = %pkt.stream_id,
                             "audio tx channel full, dropping voice burst"
                         );
                         self.stats
@@ -1065,7 +1066,7 @@ impl PttMachine {
                             let elapsed = t0.elapsed();
                             if elapsed > TRANSCODE_BUDGET {
                                 warn!(
-                                    stream_id = pkt.stream_id,
+                                    stream_id = %pkt.stream_id,
                                     elapsed_ms = elapsed.as_millis(),
                                     "dmr_to_fm gap decode over 20ms budget"
                                 );
@@ -1074,7 +1075,7 @@ impl PttMachine {
                             permit.send(make_voice_frame(pcm, pkt.stream_id));
                         }
                         Err(e) => {
-                            warn!(stream_id = pkt.stream_id, "lost-frame decode error: {e}");
+                            warn!(stream_id = %pkt.stream_id, "lost-frame decode error: {e}");
                             // permit drops, releasing its slot.
                         }
                     }
@@ -1087,7 +1088,7 @@ impl PttMachine {
                             let elapsed = t0.elapsed();
                             if elapsed > TRANSCODE_BUDGET {
                                 warn!(
-                                    stream_id = pkt.stream_id,
+                                    stream_id = %pkt.stream_id,
                                     elapsed_ms = elapsed.as_millis(),
                                     "dmr_to_fm decode over 20ms budget"
                                 );
@@ -1097,7 +1098,7 @@ impl PttMachine {
                             permit.send(make_voice_frame(pcm, pkt.stream_id));
                         }
                         Err(e) => {
-                            warn!(stream_id = pkt.stream_id, sub = i, "decode error: {e}");
+                            warn!(stream_id = %pkt.stream_id, sub = i, "decode error: {e}");
                             self.stats.frames_dropped(CallDirection::DmrToFm, 1);
                             // permit drops, releasing its slot.
                         }
@@ -1197,7 +1198,7 @@ impl PttMachine {
                 lc_rotation,
                 superframe_idx: 0,
             };
-            info!(stream_id = tx.stream_id, "TX header");
+            info!(stream_id = %tx.stream_id, "TX header");
             self.on_ptt_up();
             self.on_tx_call_start(tx.stream_id);
             self.stats.call_start(
@@ -1239,7 +1240,7 @@ impl PttMachine {
             let vseq = tx.vseq;
             match self.build_tx_voice(&pcm, &mut tx).await {
                 Some((pkt, times)) => {
-                    debug!(stream_id = tx.stream_id, vseq, "TX voice");
+                    debug!(stream_id = %tx.stream_id, vseq, "TX voice");
                     self.try_send_voice_dmrd(pkt, times, "tx_voice");
                 }
                 None => self.drop_burst_fm_to_dmr(),
@@ -1251,7 +1252,7 @@ impl PttMachine {
     pub(crate) async fn on_timeout(&mut self) {
         match self.take_state() {
             PttState::Rx(rx) => {
-                warn!(stream_id = rx.stream_id, "RX stream timeout");
+                warn!(stream_id = %rx.stream_id, "RX stream timeout");
                 self.end_rx_call(rx, TerminationReason::StreamTimeout).await;
                 self.state = PttState::RxHang(Instant::now() + self.config.hang_time);
             }
@@ -1265,7 +1266,7 @@ impl PttMachine {
                     // Keyed audio is recent here (else the FM-idle
                     // timeout would have ended the call): a stuck key.
                     warn!(
-                        stream_id = tx.stream_id,
+                        stream_id = %tx.stream_id,
                         "TX timeout; locking out TX until unkey, FM idle or tx_lockout_max"
                     );
                     self.tx_lockout = Some(TxLockout::new(now));
@@ -1274,7 +1275,7 @@ impl PttMachine {
                 } else if now >= tx.last_audio + self.config.fm_idle_timeout {
                     // Unkey lost (UDP drop, FM peer restart): end the
                     // call normally, no lockout.
-                    warn!(stream_id = tx.stream_id, "FM audio stopped without unkey");
+                    warn!(stream_id = %tx.stream_id, "FM audio stopped without unkey");
                     self.state = PttState::TxTail(
                         self.end_tx_call(tx, TerminationReason::FmIdleTimeout).await,
                     );

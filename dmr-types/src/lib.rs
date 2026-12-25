@@ -316,6 +316,29 @@ impl Serialize for Slot {
     }
 }
 
+/// Homebrew DMRD `stream_id`: opaque per-call identifier (any 32-bit
+/// value, zero included) shared by every packet of one voice call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StreamId(u32);
+
+impl StreamId {
+    pub fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+impl From<u32> for StreamId {
+    fn from(v: u32) -> Self {
+        StreamId(v)
+    }
+}
+
+impl fmt::Display for StreamId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// PCM samples per DMR voice frame: 160 samples = 20 ms at 8 kHz
 /// (ETSI TS 102 361-2; matches the AMBE-3000R RATEP_DMR encode/
 /// decode unit).

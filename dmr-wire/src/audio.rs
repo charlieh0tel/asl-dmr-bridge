@@ -4,6 +4,8 @@
 //! `AudioFrame`s; transport-specific framing (USRP seq, talkgroup,
 //! FrameType, etc.) is the transport's responsibility.
 
+use dmr_types::StreamId;
+
 /// 8 kHz mono PCM frame, 20 ms == 160 samples.  Same shape as
 /// `dmr_types::PcmFrame`; the dmr-wire crate owns its own
 /// definition so transport users don't need to import the types
@@ -24,5 +26,5 @@ pub const VOICE_SAMPLES: usize = 160;
 pub struct AudioFrame {
     pub keyup: bool,
     pub samples: Option<[i16; VOICE_SAMPLES]>,
-    pub dmr_stream_id: Option<u32>,
+    pub dmr_stream_id: Option<StreamId>,
 }
