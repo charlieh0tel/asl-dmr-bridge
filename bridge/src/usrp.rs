@@ -39,10 +39,12 @@ use pcm_utils::wav::WavRecorder;
 /// Receive USRP packets from the socket, strip the wire-only fields
 /// (seq, talkgroup, frame_type), and forward the resulting
 /// `AudioFrame` to `voice_task`.  Non-voice frame types (DTMF, text)
-/// are dropped at this seam since the voice path doesn't consume them.
+/// are dropped at this seam since the voice path doesn't consume them,
+/// as are header-only keyups (no audio; the first voice frame keys
+/// the call).
 ///
 /// Voice frames are dropped (and counted) when `voice_task`'s channel
-/// is full; PTT transitions (unkey) wait for room instead.
+/// is full; unkeys wait for room instead.
 ///
 /// Only packets whose source address matches `remote` are accepted;
 /// everything else is dropped with a warn log.  ASL3 is the sole
@@ -104,26 +106,32 @@ pub(crate) async fn rx_task(
                         if frame.frame_type != FrameType::Voice {
                             continue;
                         }
-                        let mut samples = frame.audio;
-                        if !frame.keyup {
-                            finalize_fm_in_call(&mut chain, &mut had_voice_in_call);
-                        } else if let Some(buf) = samples.as_mut() {
-                            let now = Instant::now();
-                            if last_voice.is_some_and(|t| now.duration_since(t) > fm_idle_timeout) {
+                        let audio = match (frame.keyup, frame.audio) {
+                            (false, _) => {
                                 finalize_fm_in_call(&mut chain, &mut had_voice_in_call);
+                                AudioFrame::Unkey {
+                                    dmr_stream_id: None,
+                                }
                             }
-                            last_voice = Some(now);
-                            chain.process(buf);
-                            had_voice_in_call = true;
-                        }
-                        let is_voice = frame.keyup && samples.is_some();
-                        let audio = AudioFrame {
-                            keyup: frame.keyup,
-                            samples,
-                            dmr_stream_id: None,
+                            (true, Some(mut samples)) => {
+                                let now = Instant::now();
+                                if last_voice.is_some_and(|t| now.duration_since(t) > fm_idle_timeout) {
+                                    finalize_fm_in_call(&mut chain, &mut had_voice_in_call);
+                                }
+                                last_voice = Some(now);
+                                chain.process(&mut samples);
+                                had_voice_in_call = true;
+                                AudioFrame::Voice {
+                                    samples,
+                                    dmr_stream_id: None,
+                                }
+                            }
+                            // Header-only keyup: no audio to encode, and
+                            // voice_task keys up on the first voice frame.
+                            (true, None) => continue,
                         };
-                        if !is_voice {
-                            // PTT transitions are never dropped: a lost
+                        if matches!(audio, AudioFrame::Unkey { .. }) {
+                            // Unkeys are never dropped: a lost
                             // unkey holds TX open until fm_idle_timeout.
                             // voice_task drains promptly, so wait for room.
                             let sent = tokio::select! {
@@ -170,10 +178,9 @@ pub(crate) async fn rx_task(
 /// Read `AudioFrame`s from the channel and send them as USRP packets,
 /// adding the wire-only fields (seq, talkgroup, FrameType) here.
 ///
-/// Voice frames (keyup with audio) are paced at `VOICE_FRAME_INTERVAL`
-/// by a `Pacer` that holds each stream's first frame for
-/// `prefill_frames` intervals; control frames (keyup transitions,
-/// unkey) fire immediately and reset the pacer so the next voice
+/// Voice frames are paced at `VOICE_FRAME_INTERVAL` by a `Pacer` that
+/// holds each stream's first frame for `prefill_frames` intervals;
+/// unkeys fire immediately and reset the pacer so the next voice
 /// frame starts a fresh stream.
 /// `metadata_rx` carries out-of-band `MetaEvent`s emitted by the
 /// voice task; `Call` is JSON-encoded and `Clear` becomes `"{}"`,
@@ -273,67 +280,64 @@ pub(crate) async fn tx_task(
                     return Ok(());
                 };
 
-                let is_voice = audio.keyup && audio.samples.is_some();
-                if is_voice {
-                    let deadline = pacer.schedule(Instant::now());
-                    if Instant::now() < deadline {
-                        // Cancel cuts pacing short: on shutdown the
-                        // remaining frames and the unkey go out now.
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {}
-                            _ = sleep_until(deadline) => {}
+                let (keyup, samples) = match audio {
+                    AudioFrame::Voice {
+                        mut samples,
+                        dmr_stream_id,
+                    } => {
+                        let deadline = pacer.schedule(Instant::now());
+                        if Instant::now() < deadline {
+                            // Cancel cuts pacing short: on shutdown the
+                            // remaining frames and the unkey go out now.
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {}
+                                _ = sleep_until(deadline) => {}
+                            }
                         }
-                    }
-                } else {
-                    pacer.reset();
-                }
+                        chain.process(&mut samples);
 
-                // Reset the chain on unkey so each new call starts
-                // neutral.  The per-call summary is drained later in
-                // finalize_agc_out_call (reset() leaves it intact).
-                let mut samples = audio.samples;
-                if !audio.keyup {
-                    chain.reset();
-                } else if let Some(buf) = samples.as_mut() {
-                    chain.process(buf);
-                }
-
-                // Per-call AGC-out diagnostics: open a WAV on the
-                // first voice frame of a call, accumulate levels +
-                // record while keyed, summarize and close on unkey.
-                if audio.keyup {
-                    if let Some(buf) = samples.as_ref() {
+                        // Per-call AGC-out diagnostics: open a WAV on the
+                        // first voice frame of a call, accumulate levels +
+                        // record while keyed, summarize and close on unkey.
                         if !had_voice_in_call {
-                            current_dmr_stream_id = audio.dmr_stream_id;
+                            current_dmr_stream_id = dmr_stream_id;
                             agc_out_recorder = pcm_utils::wav::open_call_recorder(
                                 pcm_record_dir.as_deref(),
                                 "dmr_to_fm_agc_out",
-                                audio.dmr_stream_id.map_or(0, StreamId::as_u32),
+                                dmr_stream_id.map_or(0, StreamId::as_u32),
                             );
                         }
-                        agc_out_levels.add_frame(buf);
+                        agc_out_levels.add_frame(&samples);
                         if let Some(rec) = agc_out_recorder.as_mut()
-                            && let Err(e) = rec.write(buf)
+                            && let Err(e) = rec.write(&samples)
                         {
                             warn!("agc_out wav write: {e}");
                             agc_out_recorder = None;
                         }
                         had_voice_in_call = true;
+                        (true, Some(samples))
                     }
-                } else {
-                    finalize_agc_out_call(
-                        &mut agc_out_levels,
-                        &mut agc_out_recorder,
-                        &mut current_dmr_stream_id,
-                        &mut had_voice_in_call,
-                        &mut chain,
-                    );
-                }
+                    AudioFrame::Unkey { .. } => {
+                        pacer.reset();
+                        // Reset the chain on unkey so each new call starts
+                        // neutral.  The per-call summary is drained in
+                        // finalize_agc_out_call (reset() leaves it intact).
+                        chain.reset();
+                        finalize_agc_out_call(
+                            &mut agc_out_levels,
+                            &mut agc_out_recorder,
+                            &mut current_dmr_stream_id,
+                            &mut had_voice_in_call,
+                            &mut chain,
+                        );
+                        (false, None)
+                    }
+                };
 
                 let frame = Frame {
                     seq,
-                    keyup: audio.keyup,
+                    keyup,
                     talkgroup,
                     frame_type: FrameType::Voice,
                     audio: samples,
@@ -613,9 +617,8 @@ mod tests {
         ));
         let sent = Instant::now();
         audio_tx
-            .send(AudioFrame {
-                keyup: true,
-                samples: make_voice_frame().audio,
+            .send(AudioFrame::Voice {
+                samples: make_voice_frame().audio.unwrap(),
                 dmr_stream_id: None,
             })
             .await
@@ -743,16 +746,51 @@ mod tests {
         sender.send_to(&unkey, listen_addr).await.unwrap();
         tokio::time::sleep(SETTLE).await;
 
-        let unkey = loop {
+        loop {
             let frame = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
                 .await
                 .expect("unkey never arrived")
                 .unwrap();
-            if !frame.keyup {
-                break frame;
+            if matches!(frame, AudioFrame::Unkey { .. }) {
+                break;
             }
-        };
-        assert!(unkey.samples.is_none());
+        }
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rx_task_drops_header_only_keyup() {
+        const RECV_TIMEOUT: Duration = Duration::from_secs(5);
+
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let listen_addr = socket.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::channel::<AudioFrame>(4);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let task = tokio::spawn(rx_task(
+            socket,
+            tx,
+            None,
+            sender.local_addr().unwrap(),
+            false,
+            Chain::new(Vec::new()),
+            TEST_FM_IDLE_TIMEOUT,
+            cancel.clone(),
+        ));
+        let keyup = Frame {
+            audio: None,
+            ..make_voice_frame()
+        }
+        .serialize(false);
+        sender.send_to(&keyup, listen_addr).await.unwrap();
+        let voice = make_voice_frame().serialize(false);
+        sender.send_to(&voice, listen_addr).await.unwrap();
+        let first = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+            .await
+            .expect("voice never arrived")
+            .unwrap();
+        assert!(matches!(first, AudioFrame::Voice { .. }), "{first:?}");
         cancel.cancel();
         task.await.unwrap().unwrap();
     }
@@ -822,18 +860,15 @@ mod tests {
         cancel.cancel();
         for _ in 0..VOICE_FRAMES {
             audio_tx
-                .send(AudioFrame {
-                    keyup: true,
-                    samples: make_voice_frame().audio,
+                .send(AudioFrame::Voice {
+                    samples: make_voice_frame().audio.unwrap(),
                     dmr_stream_id: None,
                 })
                 .await
                 .unwrap();
         }
         audio_tx
-            .send(AudioFrame {
-                keyup: false,
-                samples: None,
+            .send(AudioFrame::Unkey {
                 dmr_stream_id: None,
             })
             .await

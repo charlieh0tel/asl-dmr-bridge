@@ -138,20 +138,15 @@ fn new_stream_id() -> StreamId {
 
 // --- Audio frame builders ---
 
-fn make_voice_frame(audio: [i16; VOICE_SAMPLES], dmr_stream_id: StreamId) -> AudioFrame {
-    AudioFrame {
-        keyup: true,
-        samples: Some(audio),
+fn make_voice_frame(samples: [i16; VOICE_SAMPLES], dmr_stream_id: StreamId) -> AudioFrame {
+    AudioFrame::Voice {
+        samples,
         dmr_stream_id: Some(dmr_stream_id),
     }
 }
 
 fn make_unkey_frame(dmr_stream_id: Option<StreamId>) -> AudioFrame {
-    AudioFrame {
-        keyup: false,
-        samples: None,
-        dmr_stream_id,
-    }
+    AudioFrame::Unkey { dmr_stream_id }
 }
 
 // --- DMRD builder ---
