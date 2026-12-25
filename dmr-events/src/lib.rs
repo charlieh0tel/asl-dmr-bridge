@@ -34,7 +34,7 @@ fn serialize_destination_id<S: Serializer>(d: &Destination, s: S) -> Result<S::O
 }
 
 /// Optional resolver from on-air DMR ID to (callsign, first-name).
-/// `dmr-wire`'s voice task takes one of these to enrich `CallMetadata`
+/// `dmr-gateway`'s voice task takes one of these to enrich `CallMetadata`
 /// without a direct dependency on `dmr-subscriber` or any specific
 /// CSV format.
 pub type CallsignLookup = Arc<dyn Fn(SubscriberId) -> Option<(String, String)> + Send + Sync>;

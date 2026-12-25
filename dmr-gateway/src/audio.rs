@@ -7,9 +7,8 @@
 use dmr_types::StreamId;
 
 /// 8 kHz mono PCM frame, 20 ms == 160 samples.  Same shape as
-/// `dmr_types::PcmFrame`; the dmr-wire crate owns its own
-/// definition so transport users don't need to import the types
-/// crate.
+/// `dmr_types::PcmFrame`; this crate owns its own definition so
+/// transport users don't need to import the types crate.
 pub const VOICE_SAMPLES: usize = 160;
 
 /// Audio events crossing the FM <-> DMR seam.

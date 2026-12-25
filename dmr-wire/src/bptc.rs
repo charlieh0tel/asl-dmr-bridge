@@ -146,7 +146,7 @@ fn encode_slot_type(data_type: DataType, color_code: u8) -> [u8; 20] {
 /// `data_type`: slot type data type (e.g. `VoiceLcKind::data_type`).
 /// `color_code`: the configured color code.
 /// `sync`: 6-byte SYNC pattern (typically BS_DATA_SYNC).
-pub(crate) fn build_data_burst(
+pub fn build_data_burst(
     lc_bits: &[u8; DATA_BITS],
     data_type: DataType,
     color_code: u8,
@@ -194,13 +194,13 @@ pub(crate) fn build_data_burst(
 /// the terminator that ends it.  Selects the slot type data type and
 /// the RS(12,9) parity mask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VoiceLcKind {
+pub enum VoiceLcKind {
     Header,
     Terminator,
 }
 
 impl VoiceLcKind {
-    pub(crate) fn data_type(self) -> DataType {
+    pub fn data_type(self) -> DataType {
         match self {
             VoiceLcKind::Header => DataType::VoiceLcHeader,
             VoiceLcKind::Terminator => DataType::TerminatorWithLc,
@@ -218,7 +218,7 @@ impl VoiceLcKind {
 /// Bits in the LC body alone (PF/Res/FLCO/FID/opts/dst/src), without
 /// the RS(12,9) parity that brings the full LC to 96 bits.  Embedded
 /// LC fragments use this body shape (with a 5-bit CRC instead of RS).
-pub(crate) const LC_BODY_BITS: usize = 72;
+pub const LC_BODY_BITS: usize = 72;
 
 /// LC byte 0 low 6 bits (FLCO) for a group voice call.
 const FLCO_GROUP_VOICE: u8 = 0b00_0000;
@@ -231,10 +231,7 @@ const FLCO_MASK: u8 = 0b0011_1111;
 /// embedded LC encoding.  No RS parity is computed.  Voice header /
 /// terminator construction reuses these bytes via `build_voice_lc`,
 /// which appends RS for the BPTC payload.
-pub(crate) fn build_voice_lc_body(
-    destination: Destination,
-    src_id: SubscriberId,
-) -> [u8; LC_BODY_BITS] {
+pub fn build_voice_lc_body(destination: Destination, src_id: SubscriberId) -> [u8; LC_BODY_BITS] {
     let bytes = lc_body_bytes(destination, src_id);
     let mut bits = [0u8; LC_BODY_BITS];
     for (i, &byte) in bytes.iter().enumerate() {
@@ -268,7 +265,7 @@ fn lc_body_bytes(destination: Destination, src_id: SubscriberId) -> [u8; 9] {
 ///         + dst_id(24) + src_id(24) + RS(12,9) parity(24)
 ///
 /// `kind` selects the RS mask.  Returns individual bits.
-pub(crate) fn build_voice_lc(
+pub fn build_voice_lc(
     destination: Destination,
     src_id: SubscriberId,
     kind: VoiceLcKind,
@@ -306,26 +303,26 @@ pub(crate) fn build_voice_lc(
 /// Result of decoding a captured voice LC header / terminator burst
 /// for log-only validation.  All fields are diagnostic, not
 /// authoritative -- the DMRD header remains the source of truth.
-pub(crate) struct DecodedVoiceLc {
+pub struct DecodedVoiceLc {
     /// LC body src_id (bytes 6..8 packed big-endian, 24-bit).
     /// If RS correction succeeded, this is the corrected value.
-    pub(crate) src_id: u32,
+    pub src_id: u32,
     /// LC body FLCO + dst_id (bytes 0 and 3..5).  `None` when the FLCO
     /// is not group / unit voice or the ID is out of range.
-    pub(crate) destination: Option<Destination>,
+    pub destination: Option<Destination>,
     /// RS(12,9) syndromes BEFORE correction (all-zero means the
     /// original codeword was already valid; non-zero means either
     /// correction was applied or the error was uncorrectable).
-    pub(crate) rs_syndromes: [u8; 3],
+    pub rs_syndromes: [u8; 3],
     /// Whether RS single-byte correction succeeded.  true if the
     /// codeword was already valid OR was corrected; false if >= 2
     /// byte errors were detected and the LC body may be wrong.
-    pub(crate) rs_corrected: bool,
+    pub rs_corrected: bool,
     /// Bits flipped by BPTC Hamming correction (row + column passes).
     /// 0 means the BPTC matrix was already valid; small counts are
     /// expected on noisy paths; high counts hint at miscorrection
     /// since row-pass Hamming(15,11,3) cannot detect multi-bit errors.
-    pub(crate) bptc_corrected_bits: u8,
+    pub bptc_corrected_bits: u8,
 }
 
 /// BPTC decoder with single-bit error correction across rows
@@ -412,7 +409,7 @@ pub(crate) fn extract_burst_interleaved(burst: &[u8; DMR_DATA_SIZE]) -> [u8; BPT
 /// caller compares src_id/dst_id against the DMRD header's values
 /// for additional cross-check; mismatches are interesting log
 /// signals but not authoritative.
-pub(crate) fn decode_voice_lc_burst(
+pub fn decode_voice_lc_burst(
     burst: &[u8; DMR_DATA_SIZE],
     kind: VoiceLcKind,
 ) -> Option<DecodedVoiceLc> {

@@ -27,6 +27,8 @@ use tracing::warn;
 use crate::config::RuntimeConfig;
 use crate::network::NetworkProfile;
 use dmr_events::StatsEvent;
+use dmr_gateway::ControlEvent;
+use dmr_gateway::outbound::DmrdOutReceiver;
 use dmr_types::DmrId;
 use dmr_wire::dmrd::Dmrd;
 use dmr_wire::dmrd::DmrdError;
@@ -36,8 +38,6 @@ use dmr_wire::homebrew::rptcl;
 use dmr_wire::homebrew::rptk;
 use dmr_wire::homebrew::rptl;
 use dmr_wire::homebrew::rptping;
-use dmr_wire::voice::ControlEvent;
-use dmr_wire::voice::outbound::DmrdOutReceiver;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NetworkError {
@@ -690,11 +690,11 @@ async fn drain_outbound(socket: &UdpSocket, dmrd_out_rx: &mut DmrdOutReceiver, b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dmr_gateway::outbound;
     use dmr_wire::dmrd::PACKET_SIZE as DMRD_PACKET_SIZE;
     use dmr_wire::homebrew::TAG_RPTACK;
     use dmr_wire::homebrew::TAG_RPTK;
     use dmr_wire::homebrew::TAG_RPTL;
-    use dmr_wire::voice::outbound;
 
     use crate::network::brandmeister::Brandmeister;
 

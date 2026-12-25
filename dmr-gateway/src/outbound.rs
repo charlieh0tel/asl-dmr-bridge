@@ -26,7 +26,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 
-use crate::dmrd::PACKET_SIZE;
+use dmr_wire::dmrd::PACKET_SIZE;
 
 /// One serialized DMRD packet bound for the network, tagged with its
 /// backpressure class.

@@ -24,6 +24,7 @@ brandmeister-api.workspace = true
 dmr-subscriber.workspace = true
 dmr-types.workspace = true
 dmr-events.workspace = true
+dmr-gateway.workspace = true
 dmr-wire.workspace = true
 dsp.workspace = true
 pcm-utils.workspace = true
