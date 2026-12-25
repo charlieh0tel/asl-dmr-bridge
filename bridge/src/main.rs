@@ -6,7 +6,6 @@ mod duration;
 mod homebrew_client;
 mod network;
 mod stats;
-mod types;
 mod usrp;
 
 use std::net::SocketAddr;
