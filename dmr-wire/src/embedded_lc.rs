@@ -132,7 +132,7 @@ fn encode_raw(lc_bits: &[u8; DATA_BITS]) -> [u8; RAW_BITS] {
 /// (as 4-byte arrays, MSB-first).  fragments[0] is burst B, [1] is C,
 /// [2] is D, [3] is E.  Burst F has no fragment -- use LCSS_NULL and
 /// zeroed embedded bytes.
-pub(crate) fn build_fragments(lc_bits: &[u8; DATA_BITS]) -> [[u8; FRAGMENT_BYTES]; 4] {
+pub fn build_fragments(lc_bits: &[u8; DATA_BITS]) -> [[u8; FRAGMENT_BYTES]; 4] {
     let raw = encode_raw(lc_bits);
     let mut out = [[0u8; FRAGMENT_BYTES]; 4];
     for (n, fragment) in out.iter_mut().enumerate() {
@@ -150,7 +150,7 @@ pub(crate) fn build_fragments(lc_bits: &[u8; DATA_BITS]) -> [[u8; FRAGMENT_BYTES
 
 /// LCSS to use for embedded LC fragment `n` (0..4).  Fragment 0 is
 /// "first" (LCSS=1), 1 and 2 are "continuation" (3), 3 is "last" (2).
-pub(crate) fn lcss_for_fragment(n: usize) -> u8 {
+pub fn lcss_for_fragment(n: usize) -> u8 {
     match n {
         0 => LCSS_FIRST,
         1 | 2 => LCSS_CONTINUATION,
@@ -260,7 +260,7 @@ mod tests {
     }
 
     /// Build a 72-bit bit-array from 9 bytes MSB-first.  Test helper
-    /// mirroring what voice.rs does with build_voice_lc output slicing.
+    /// mirroring what dmr-gateway does with build_voice_lc output slicing.
     fn lc_bits_from_bytes(lc_bytes: [u8; 9]) -> [u8; DATA_BITS] {
         let mut bits = [0u8; DATA_BITS];
         for (i, byte) in lc_bytes.iter().enumerate() {

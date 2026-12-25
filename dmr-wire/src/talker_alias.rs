@@ -59,7 +59,7 @@ const LC_BITS: usize = 72;
 /// the embedded LC encoder will rotate through.  Empty / non-ASCII /
 /// over-length input returns an empty Vec and the caller skips TA
 /// emission.
-pub(crate) fn encode_talker_alias_lcs(text: &str) -> Vec<[u8; LC_BITS]> {
+pub fn encode_talker_alias_lcs(text: &str) -> Vec<[u8; LC_BITS]> {
     if text.is_empty() || text.len() > MAX_ALIAS_CHARS || !text.is_ascii() {
         return Vec::new();
     }

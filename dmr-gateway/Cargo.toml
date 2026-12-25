@@ -1,0 +1,22 @@
+[package]
+name = "dmr-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Half-duplex FM <-> DMR voice gateway runtime (PTT state machine, codec thread) for asl-dmr-bridge."
+
+[dependencies]
+ambe.workspace = true
+dmr-types.workspace = true
+dmr-events.workspace = true
+dmr-wire.workspace = true
+dsp.workspace = true
+getrandom.workspace = true
+pcm-utils.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
