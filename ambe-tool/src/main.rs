@@ -8,10 +8,14 @@
 //!   MSB-first into 7 bytes in mbelib `ambe_d[]` order (FEC stripped)
 
 use std::io::Write as _;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use ambe::cli::ChipArgs;
+use ambe::cli::NeuralDecoderArgs;
+use ambe::cli::NeuralEncoderArgs;
+use ambe::spec::AmbeserverSpec;
+use ambe::spec::BackendKind;
 use ambe::voice_channel::{RAW_BYTES, channel_encode, permute_mbelib_to_chip, to_source_bits};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -46,38 +50,17 @@ enum FrameFormat {
     Bin,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum EncoderBackend {
-    Thumbdv,
-    Ambeserver,
-    Dynarmic,
-    Neural,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum DecoderBackend {
-    Thumbdv,
-    Ambeserver,
-    Dynarmic,
-    Neural,
-}
-
 // ---------------------------------------------------------------------------
 // Subcommand args
 
 #[derive(clap::Args)]
 struct EncodeArgs {
     #[arg(long, value_enum)]
-    encoder: EncoderBackend,
-    /// Serial port for thumbdv encoder.
-    #[arg(long, default_value = "/dev/ttyUSB0")]
-    serial: String,
-    /// AMBEserver UDP address.
-    #[arg(long, default_value = "127.0.0.1:2460")]
-    ambeserver: String,
-    /// ONNX model path for neural encoder.
-    #[arg(long)]
-    encoder_model: Option<PathBuf>,
+    encoder: BackendKind,
+    #[command(flatten)]
+    chip: ChipArgs,
+    #[command(flatten)]
+    neural: NeuralEncoderArgs,
     /// Output file format (ambe = 9-byte channel-coded; bin = 7-byte 49-bit source bits).
     #[arg(long, value_enum, default_value_t)]
     out_format: FrameFormat,
@@ -90,16 +73,11 @@ struct EncodeArgs {
 #[derive(clap::Args)]
 struct DecodeArgs {
     #[arg(long, value_enum)]
-    decoder: DecoderBackend,
-    /// Serial port for thumbdv decoder.
-    #[arg(long, default_value = "/dev/ttyUSB0")]
-    serial: String,
-    /// AMBEserver UDP address.
-    #[arg(long, default_value = "127.0.0.1:2460")]
-    ambeserver: String,
-    /// Directory with decoder_frame.onnx and GRU weight files for neural decoder.
-    #[arg(long)]
-    decoder_model: Option<PathBuf>,
+    decoder: BackendKind,
+    #[command(flatten)]
+    chip: ChipArgs,
+    #[command(flatten)]
+    neural: NeuralDecoderArgs,
     /// Input file format (ambe = 9-byte channel-coded; bin = 7-byte 49-bit source bits).
     #[arg(long, value_enum, default_value_t)]
     in_format: FrameFormat,
@@ -112,128 +90,46 @@ struct DecodeArgs {
 #[derive(clap::Args)]
 struct RoundtripArgs {
     #[arg(long, value_enum)]
-    encoder: EncoderBackend,
+    encoder: BackendKind,
     #[arg(long, value_enum)]
-    decoder: DecoderBackend,
-    /// Serial port for both thumbdv sides; overridden per-side by --encoder-serial/--decoder-serial.
-    #[arg(long, default_value = "/dev/ttyUSB0")]
-    serial: String,
-    /// AMBEserver address for both sides; overridden per-side by --encoder-ambeserver/--decoder-ambeserver.
-    #[arg(long, default_value = "127.0.0.1:2460")]
-    ambeserver: String,
+    decoder: BackendKind,
+    /// Connection settings for both sides; --encoder-serial /
+    /// --encoder-ambeserver / --decoder-serial / --decoder-ambeserver
+    /// override per side.
+    #[command(flatten)]
+    chip: ChipArgs,
     /// Serial port for thumbdv encoder (overrides --serial).
     #[arg(long)]
     encoder_serial: Option<String>,
     /// AMBEserver address for encoder (overrides --ambeserver).
     #[arg(long)]
-    encoder_ambeserver: Option<String>,
-    /// ONNX model path for neural encoder.
-    #[arg(long)]
-    encoder_model: Option<PathBuf>,
+    encoder_ambeserver: Option<AmbeserverSpec>,
     /// Serial port for thumbdv decoder (overrides --serial).
     #[arg(long)]
     decoder_serial: Option<String>,
     /// AMBEserver address for decoder (overrides --ambeserver).
     #[arg(long)]
-    decoder_ambeserver: Option<String>,
-    /// Directory with decoder_frame.onnx and GRU weight files for neural decoder.
-    #[arg(long)]
-    decoder_model: Option<PathBuf>,
+    decoder_ambeserver: Option<AmbeserverSpec>,
+    #[command(flatten)]
+    neural_encoder: NeuralEncoderArgs,
+    #[command(flatten)]
+    neural_decoder: NeuralDecoderArgs,
     #[arg(long = "in")]
     input: PathBuf,
     #[arg(long = "out")]
     output: PathBuf,
 }
 
-// ---------------------------------------------------------------------------
-// Backend factories
-
-fn open_encoder(
-    backend: EncoderBackend,
-    serial: &str,
-    ambeserver: &str,
-    model: Option<&Path>,
-) -> Result<Box<dyn ambe::Encoder>> {
-    match backend {
-        EncoderBackend::Thumbdv => {
-            #[cfg(feature = "thumbdv")]
-            {
-                Ok(ambe::open_thumbdv(serial, None)?.into_encoder())
-            }
-            #[cfg(not(feature = "thumbdv"))]
-            anyhow::bail!("thumbdv not compiled; rebuild with --features thumbdv")
-        }
-        EncoderBackend::Ambeserver => {
-            let addr: SocketAddr = ambeserver
-                .parse()
-                .with_context(|| format!("parse --ambeserver {ambeserver}"))?;
-            Ok(ambe::open_ambeserver(addr)?.into_encoder())
-        }
-        EncoderBackend::Dynarmic => {
-            #[cfg(feature = "dynarmic")]
-            {
-                Ok(ambe::open_dynarmic().into_encoder())
-            }
-            #[cfg(not(feature = "dynarmic"))]
-            anyhow::bail!("dynarmic not compiled; rebuild with --features dynarmic")
-        }
-        EncoderBackend::Neural => {
-            #[cfg(feature = "neural")]
-            {
-                let path = model.context("--encoder-model required for neural encoder")?;
-                return Ok(ambe::open_neural_encoder(path)?);
-            }
-            #[cfg(not(feature = "neural"))]
-            {
-                let _ = model;
-                anyhow::bail!("neural not compiled; rebuild with --features neural")
-            }
-        }
-    }
-}
-
-fn open_decoder(
-    backend: DecoderBackend,
-    serial: &str,
-    ambeserver: &str,
-    decoder_dir: Option<&Path>,
-) -> Result<Box<dyn ambe::Decoder>> {
-    match backend {
-        DecoderBackend::Thumbdv => {
-            #[cfg(feature = "thumbdv")]
-            {
-                Ok(ambe::open_thumbdv(serial, None)?.into_decoder())
-            }
-            #[cfg(not(feature = "thumbdv"))]
-            anyhow::bail!("thumbdv not compiled; rebuild with --features thumbdv")
-        }
-        DecoderBackend::Ambeserver => {
-            let addr: SocketAddr = ambeserver
-                .parse()
-                .with_context(|| format!("parse --ambeserver {ambeserver}"))?;
-            Ok(ambe::open_ambeserver(addr)?.into_decoder())
-        }
-        DecoderBackend::Dynarmic => {
-            #[cfg(feature = "dynarmic")]
-            {
-                Ok(ambe::open_dynarmic().into_decoder())
-            }
-            #[cfg(not(feature = "dynarmic"))]
-            anyhow::bail!("dynarmic not compiled; rebuild with --features dynarmic")
-        }
-        DecoderBackend::Neural => {
-            #[cfg(feature = "neural")]
-            {
-                // native_gru step: both model and weights in the same directory.
-                let dir = decoder_dir.context("--decoder-model required for neural decoder")?;
-                return Ok(ambe::open_native_gru_decoder_from_dirs(dir, dir, 0.7)?);
-            }
-            #[cfg(not(feature = "neural"))]
-            {
-                let _ = decoder_dir;
-                anyhow::bail!("neural not compiled; rebuild with --features neural")
-            }
-        }
+/// `chip` with one side's `--*-serial` / `--*-ambeserver` overrides.
+fn side_chip(
+    chip: &ChipArgs,
+    serial: Option<&String>,
+    ambeserver: Option<&AmbeserverSpec>,
+) -> ChipArgs {
+    ChipArgs {
+        serial: serial.unwrap_or(&chip.serial).clone(),
+        baud: chip.baud,
+        ambeserver: ambeserver.unwrap_or(&chip.ambeserver).clone(),
     }
 }
 
@@ -366,12 +262,7 @@ fn write_wav(path: &Path, samples: &[i16]) -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Encode(a) => {
-            let mut enc = open_encoder(
-                a.encoder,
-                &a.serial,
-                &a.ambeserver,
-                a.encoder_model.as_deref(),
-            )?;
+            let mut enc = a.neural.encoder_spec(a.encoder, &a.chip)?.open()?;
             let samples = read_wav(&a.input)?;
             info!(frames = samples.len() / PCM_SAMPLES, path = %a.input.display(), "encoding");
             let frames = encode_all(enc.as_mut(), &samples)?;
@@ -379,12 +270,7 @@ fn run(cli: Cli) -> Result<()> {
             info!(frames = frames.len(), path = %a.output.display(), "encoded");
         }
         Cmd::Decode(a) => {
-            let mut dec = open_decoder(
-                a.decoder,
-                &a.serial,
-                &a.ambeserver,
-                a.decoder_model.as_deref(),
-            )?;
+            let mut dec = a.neural.decoder_spec(a.decoder, &a.chip)?.open()?;
             let frames = read_frames(&a.input, a.in_format)?;
             info!(frames = frames.len(), path = %a.input.display(), "decoding");
             let samples = decode_all(dec.as_mut(), &frames)?;
@@ -392,19 +278,22 @@ fn run(cli: Cli) -> Result<()> {
             info!(samples = samples.len(), path = %a.output.display(), "decoded");
         }
         Cmd::Roundtrip(a) => {
-            let enc_serial = a.encoder_serial.as_deref().unwrap_or(&a.serial);
-            let dec_serial = a.decoder_serial.as_deref().unwrap_or(&a.serial);
-            let enc_ambeserver = a.encoder_ambeserver.as_deref().unwrap_or(&a.ambeserver);
-            let dec_ambeserver = a.decoder_ambeserver.as_deref().unwrap_or(&a.ambeserver);
+            let encoder_chip = side_chip(
+                &a.chip,
+                a.encoder_serial.as_ref(),
+                a.encoder_ambeserver.as_ref(),
+            );
+            let decoder_chip = side_chip(
+                &a.chip,
+                a.decoder_serial.as_ref(),
+                a.decoder_ambeserver.as_ref(),
+            );
+            let encoder = a.neural_encoder.encoder_spec(a.encoder, &encoder_chip)?;
+            let decoder = a.neural_decoder.decoder_spec(a.decoder, &decoder_chip)?;
             // Encode and drop before opening decoder so thumbdv->thumbdv
             // doesn't double-open the serial port.
             let frames = {
-                let mut enc = open_encoder(
-                    a.encoder,
-                    enc_serial,
-                    enc_ambeserver,
-                    a.encoder_model.as_deref(),
-                )?;
+                let mut enc = encoder.open()?;
                 let samples = read_wav(&a.input)?;
                 info!(
                     frames = samples.len() / PCM_SAMPLES,
@@ -414,12 +303,7 @@ fn run(cli: Cli) -> Result<()> {
                 encode_all(enc.as_mut(), &samples)?
             };
             let samples = {
-                let mut dec = open_decoder(
-                    a.decoder,
-                    dec_serial,
-                    dec_ambeserver,
-                    a.decoder_model.as_deref(),
-                )?;
+                let mut dec = decoder.open()?;
                 info!(frames = frames.len(), "decoding");
                 decode_all(dec.as_mut(), &frames)?
             };
@@ -438,5 +322,61 @@ fn main() -> ExitCode {
             eprintln!("error: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ambe::spec::ChipSpec;
+    use ambe::spec::DEFAULT_SERIAL_PORT;
+    use ambe::spec::DecoderSpec;
+    use ambe::spec::EncoderSpec;
+
+    use super::*;
+
+    #[test]
+    fn roundtrip_per_side_overrides() {
+        let cli = Cli::try_parse_from([
+            "ambe-tool",
+            "roundtrip",
+            "--encoder",
+            "thumbdv",
+            "--decoder",
+            "ambeserver",
+            "--encoder-serial",
+            "/dev/ttyUSB1",
+            "--decoder-ambeserver",
+            "10.0.0.2",
+            "--baud",
+            "230400",
+            "--in",
+            "in.wav",
+            "--out",
+            "out.wav",
+        ])
+        .expect("parse");
+        let Cmd::Roundtrip(a) = cli.cmd else {
+            panic!("not roundtrip");
+        };
+        let encoder_chip = side_chip(&a.chip, a.encoder_serial.as_ref(), None);
+        let decoder_chip = side_chip(&a.chip, None, a.decoder_ambeserver.as_ref());
+        let EncoderSpec::Chip(ChipSpec::ThumbDv(thumbdv)) = a
+            .neural_encoder
+            .encoder_spec(a.encoder, &encoder_chip)
+            .expect("encoder")
+        else {
+            panic!("not thumbdv");
+        };
+        assert_eq!(thumbdv.serial_port, "/dev/ttyUSB1");
+        assert_eq!(thumbdv.serial_baud, 230_400);
+        assert_eq!(decoder_chip.serial, DEFAULT_SERIAL_PORT);
+        let DecoderSpec::Chip(ChipSpec::Ambeserver(ambeserver)) = a
+            .neural_decoder
+            .decoder_spec(a.decoder, &decoder_chip)
+            .expect("decoder")
+        else {
+            panic!("not ambeserver");
+        };
+        assert_eq!(ambeserver.to_string(), "10.0.0.2:2460");
     }
 }

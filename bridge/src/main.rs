@@ -55,7 +55,6 @@ const SHUTDOWN_DRAIN: Duration = CODEC_SHUTDOWN_BUDGET.saturating_add(SHUTDOWN_D
 
 use crate::cli::Args;
 use crate::config::Network;
-use crate::config::VocoderBackend;
 use crate::network::brandmeister::Brandmeister;
 use dmr_events::CallsignLookup;
 use dmr_subscriber::Subscribers;
@@ -73,130 +72,6 @@ const API_KEY_ENV: &str = "BRANDMEISTER_API_KEY";
 fn make_profile(profile: &Network) -> Box<dyn network::NetworkProfile> {
     match profile {
         Network::Brandmeister => Box::new(Brandmeister),
-    }
-}
-
-/// Open the non-neural backend behind one half (encoder or decoder) of
-/// the neural backend; the caller keeps the half it needs.  `Neural`
-/// is never passed here -- the caller handles that path.
-#[cfg(feature = "neural")]
-async fn make_neural_half(
-    half: config::NeuralHalf,
-    config: &config::VocoderConfig,
-) -> anyhow::Result<ambe::Codec> {
-    match half {
-        config::NeuralHalf::Neural => unreachable!("neural half handled by caller"),
-        config::NeuralHalf::Dynarmic => {
-            #[cfg(feature = "dynarmic")]
-            return Ok(ambe::open_dynarmic());
-            #[cfg(not(feature = "dynarmic"))]
-            anyhow::bail!("dynarmic requires the 'dynarmic' feature")
-        }
-        config::NeuralHalf::ThumbDV => {
-            #[cfg(feature = "thumbdv")]
-            {
-                let tdc = config.thumbdv.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("[vocoder.neural] decoder = thumbdv requires [vocoder.thumbdv]")
-                })?;
-                Ok(ambe::open_thumbdv(&tdc.serial_port, tdc.serial_baud)?)
-            }
-            #[cfg(not(feature = "thumbdv"))]
-            anyhow::bail!("thumbdv requires the 'thumbdv' feature")
-        }
-        config::NeuralHalf::Ambeserver => {
-            let asc = config.ambeserver.as_ref().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "[vocoder.neural] decoder = ambeserver requires [vocoder.ambeserver]"
-                )
-            })?;
-            let port = asc.port.unwrap_or(2460);
-            let addr = resolve_socket_addr(&asc.host, port).await?;
-            Ok(ambe::open_ambeserver(addr)?)
-        }
-    }
-}
-
-async fn make_vocoder(config: &config::VocoderConfig) -> anyhow::Result<ambe::Codec> {
-    match config.backend {
-        #[cfg(feature = "thumbdv")]
-        VocoderBackend::ThumbDV => {
-            let tdc = config
-                .thumbdv
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("backend = thumbdv requires [vocoder.thumbdv]"))?;
-            Ok(ambe::open_thumbdv(&tdc.serial_port, tdc.serial_baud)?)
-        }
-        #[cfg(not(feature = "thumbdv"))]
-        VocoderBackend::ThumbDV => {
-            anyhow::bail!("thumbdv backend not compiled (enable the 'thumbdv' feature)")
-        }
-        VocoderBackend::Ambeserver => {
-            let asc = config.ambeserver.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("backend = ambeserver requires [vocoder.ambeserver]")
-            })?;
-            let port = asc.port.unwrap_or(2460);
-            let addr = resolve_socket_addr(&asc.host, port).await?;
-            Ok(ambe::open_ambeserver(addr)?)
-        }
-        #[cfg(feature = "neural")]
-        VocoderBackend::Neural => {
-            let nc = config
-                .neural
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("neural backend requires [vocoder.neural]"))?;
-            let decoder: Box<dyn ambe::Decoder> = match nc.decoder_backend {
-                config::NeuralHalf::Neural => {
-                    let dc = nc.decoder.as_ref().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "decoder_backend = \"neural\" requires [vocoder.neural.decoder]"
-                        )
-                    })?;
-                    let temperature = dc.sample_temperature.unwrap_or(0.7);
-                    match dc.step {
-                        config::NeuralDecoderStep::NativeGru => {
-                            let weights_dir = dc.weights_dir.as_deref().ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "[vocoder.neural.decoder] weights_dir required \
-                                     when step = \"native_gru\""
-                                )
-                            })?;
-                            ambe::open_native_gru_decoder_from_dirs(
-                                &dc.split_dir,
-                                weights_dir,
-                                temperature,
-                            )?
-                        }
-                        config::NeuralDecoderStep::Onnx => {
-                            ambe::open_neural_decoder_from_dir(&dc.split_dir, temperature)?
-                        }
-                    }
-                }
-                half => make_neural_half(half, config).await?.into_decoder(),
-            };
-            let encoder = match nc.encoder_backend {
-                config::NeuralHalf::Neural => {
-                    let path = nc.encoder_model_path.as_deref().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "[vocoder.neural] encoder_model_path required \
-                             when encoder_backend = \"neural\""
-                        )
-                    })?;
-                    ambe::open_neural_encoder(path)?
-                }
-                half => make_neural_half(half, config).await?.into_encoder(),
-            };
-            Ok(ambe::Codec::split(encoder, decoder))
-        }
-        #[cfg(not(feature = "neural"))]
-        VocoderBackend::Neural => {
-            anyhow::bail!("neural backend not compiled (enable the 'neural' feature)")
-        }
-        #[cfg(feature = "dynarmic")]
-        VocoderBackend::Dynarmic => Ok(ambe::open_dynarmic()),
-        #[cfg(not(feature = "dynarmic"))]
-        VocoderBackend::Dynarmic => {
-            anyhow::bail!("dynarmic backend not compiled (enable the 'dynarmic' feature)")
-        }
     }
 }
 
@@ -521,15 +396,17 @@ async fn async_main() -> anyhow::Result<()> {
     let stats_state = Arc::new(stats::Stats::new());
 
     let profile = make_profile(&config.network.profile);
-    let mut vocoder = make_vocoder(&config.vocoder).await?;
-    // Pay JIT init now rather than inside the first call, where it
-    // delays the first frame.  Must follow make_vocoder: neural model
-    // load has to precede dynarmic init.
-    let mut vocoder = tokio::task::spawn_blocking(move || {
+    // Opening is blocking (DNS, serial, model load).  Pay JIT init
+    // now rather than inside the first call, where it delays the
+    // first frame; warm-up must follow open: neural model load has to
+    // precede dynarmic init.
+    let vocoder_spec = config.vocoder.clone();
+    let mut vocoder = tokio::task::spawn_blocking(move || -> anyhow::Result<ambe::Codec> {
+        let mut vocoder = vocoder_spec.open().context("opening vocoder")?;
         vocoder.warm_cache();
-        vocoder
+        Ok(vocoder)
     })
-    .await?;
+    .await??;
     // Static gain runs in the audio chains for every backend; pin the
     // codec's own gain (chip GAIN) at unity so it never stacks.
     vocoder.set_gain(dsp::dB::UNITY, dsp::dB::UNITY)?;

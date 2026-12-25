@@ -154,6 +154,20 @@ decoder).  Backends:
   kernel (`native_gru` or `onnx`).  `warm_cache()` defers dynarmic JIT
   init until after tract model loading completes.
 
+Backend selection is one type, `ambe::spec::CodecSpec`: `Joint(ChipSpec)`
+(thumbdv / ambeserver / dynarmic) or `Split { EncoderSpec, DecoderSpec }`,
+where each half is a `ChipSpec` half or neural (encoder model path;
+decoder model dir + step kernel with its weights + sample temperature).
+`open()` (on the codec or on either half) is the only place a selection
+becomes a backend, and the shared defaults (AMBEserver port, ThumbDV
+baud, sample temperature) are `ambe::spec` constants.  Every variant
+exists in every build; one whose cargo feature is off fails
+`check_compiled()` / `open()` with `VocoderError::NotCompiled`.  The
+bridge parses `[vocoder]` straight into a `CodecSpec` (a missing
+required sub-section, or a backend not compiled in, is a config error
+at load); `ambe-tool`, `ambeserver` and the examples map `clap` flags
+onto it via `ambe::cli`.
+
 DV3000 packet format (shared by ThumbDV and AMBEserver):
 - Start byte 0x61, 2-byte big-endian payload length, 1-byte type.
 - Types: 0x00 control, 0x01 AMBE, 0x02 audio.

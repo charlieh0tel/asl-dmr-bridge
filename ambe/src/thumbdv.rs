@@ -33,7 +33,6 @@ use dv3000_wire::is_ready;
 use dv3000_wire::serial::CONTROL_TIMEOUT;
 use dv3000_wire::serial::SerialTransport;
 
-const DEFAULT_BAUD: u32 = 460_800;
 const REQUIRED_LATENCY_MS: u32 = 1;
 
 /// sysfs `latency_timer` for serial device `path`.  Resolves symlinks
@@ -105,8 +104,7 @@ fn check_latency_timer(_path: &str) -> Result<(), VocoderError> {
 /// discards stale replies (see [`dv3000_wire::serial`]).
 type Transport = SerialTransport<Box<dyn serialport::SerialPort>>;
 
-fn open_transport(path: &str, baud: Option<u32>) -> Result<Transport, VocoderError> {
-    let baud = baud.unwrap_or(DEFAULT_BAUD);
+fn open_transport(path: &str, baud: u32) -> Result<Transport, VocoderError> {
     let port = serialport::new(path, baud)
         .timeout(CONTROL_TIMEOUT)
         .open()
@@ -132,7 +130,7 @@ impl ThumbDv {
     /// the ThumbDV packet flow.  Fix with:
     ///   echo 1 | sudo tee /sys/bus/usb-serial/devices/ttyUSB0/latency_timer
     /// Reference: https://github.com/f4exb/serialDV
-    pub(crate) fn open(path: &str, baud: Option<u32>) -> Result<Self, VocoderError> {
+    pub(crate) fn open(path: &str, baud: u32) -> Result<Self, VocoderError> {
         check_latency_timer(path)?;
         let mut dv = Self {
             transport: open_transport(path, baud)?,
@@ -239,7 +237,7 @@ impl ThumbDvClient {
     /// Open the serial device, reset the chip, and wait for the
     /// READY response.  No RATEP / GAIN is set; caller configures
     /// before encoding.
-    pub(crate) fn open(path: &str, baud: Option<u32>) -> Result<Self, VocoderError> {
+    pub(crate) fn open(path: &str, baud: u32) -> Result<Self, VocoderError> {
         let mut client = Self {
             transport: open_transport(path, baud)?,
         };

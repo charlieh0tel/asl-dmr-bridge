@@ -12,6 +12,8 @@ thumbdv = ["dep:serialport", "dv3000-wire/serialport"]
 # step) need no MD380 firmware.  `open_neural` (neural encode +
 # dynarmic decode) needs both features.
 neural = ["dep:tract-onnx", "dep:serde_json", "dep:getrandom"]
+# `serde::Deserialize` for the `spec` input types (bridge config).
+serde = ["dep:serde"]
 # Exposes `test_harness` + `test_vectors` for integration tests and
 # the `gen_golden` example.  Off by default so the public API of the
 # crate doesn't include test-only code.
@@ -30,6 +32,7 @@ tract-onnx = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 pulp = "0.22.3"
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true

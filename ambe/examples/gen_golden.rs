@@ -40,7 +40,8 @@ fn main() -> std::io::Result<()> {
                 eprintln!("thumbdv requires serial port path");
                 std::process::exit(1);
             });
-            ambe::open_thumbdv(path, None).unwrap_or_else(|e| panic!("opening thumbdv: {e}"))
+            ambe::open_thumbdv(path, ambe::spec::DEFAULT_THUMBDV_BAUD)
+                .unwrap_or_else(|e| panic!("opening thumbdv: {e}"))
         }
         #[cfg(not(feature = "thumbdv"))]
         "thumbdv" => {
