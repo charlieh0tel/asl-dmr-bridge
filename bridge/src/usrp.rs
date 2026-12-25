@@ -997,14 +997,19 @@ mod tests {
             color_code: dmr_types::ColorCode::try_from(1).unwrap(),
             callsign: String::new(),
         };
+        let io = dmr_wire::voice::VoiceIo {
+            dmrd_in: dmrd_in_rx,
+            audio_in: audio_in_rx,
+            control_in: control_rx,
+            outputs: dmr_wire::voice::VoiceOutputs {
+                audio: audio_out_tx,
+                dmrd: dmrd_out_tx,
+                metadata: metadata_tx,
+                stats: None,
+            },
+        };
         let voice = tokio::spawn(dmr_wire::voice::voice_task(
-            dmrd_in_rx,
-            audio_in_rx,
-            control_rx,
-            audio_out_tx,
-            dmrd_out_tx,
-            metadata_tx,
-            None,
+            io,
             None,
             ambe::Codec::split(Box::new(NullEncoder), Box::new(StuckFlushDecoder)),
             voice_config,

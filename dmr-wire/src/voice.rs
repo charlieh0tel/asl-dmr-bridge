@@ -264,36 +264,52 @@ pub struct PttDiagnostics {
 #[error("vocoder unusable: {0}")]
 pub struct VocoderFailed(String);
 
+/// Channel ends `voice_task` reads from and writes to.
+pub struct VoiceIo {
+    /// Inbound DMRD from the Homebrew client.
+    pub dmrd_in: mpsc::Receiver<Dmrd>,
+    /// FM audio from the FM transport.
+    pub audio_in: mpsc::Receiver<AudioFrame>,
+    /// Out-of-band transport events.
+    pub control_in: mpsc::Receiver<ControlEvent>,
+    pub outputs: VoiceOutputs,
+}
+
+/// Channel ends the PTT machine sends on.
+pub struct VoiceOutputs {
+    /// Decoded audio (and unkeys) to the FM transport.
+    pub audio: mpsc::Sender<AudioFrame>,
+    /// Outbound DMRD to the Homebrew client.
+    pub dmrd: DmrdOutSender,
+    /// Call metadata for the FM transport.
+    pub metadata: mpsc::Sender<MetaEvent>,
+    /// Best-effort stats; `None` disables them.
+    pub stats: Option<mpsc::Sender<StatsEvent>>,
+}
+
 /// All exit paths are graceful (cancel, channel close) and run
 /// `on_shutdown`.  Per-frame errors (decode, send) are logged and the
 /// loop continues.  Returns `Err` only if the codec died, so the
 /// supervisor sees a failure rather than a clean exit.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "voice_task is the bridge's central wiring point: 4 channel ends + optional callsign lookup + vocoder + config + cancel; refactoring into a struct adds indirection without simplifying any single call site."
-)]
 pub async fn voice_task(
-    mut dmrd_rx: mpsc::Receiver<Dmrd>,
-    mut audio_rx: mpsc::Receiver<AudioFrame>,
-    mut control_rx: mpsc::Receiver<ControlEvent>,
-    audio_tx: mpsc::Sender<AudioFrame>,
-    dmrd_out: DmrdOutSender,
-    metadata_tx: mpsc::Sender<MetaEvent>,
-    stats_tx: Option<mpsc::Sender<StatsEvent>>,
+    io: VoiceIo,
     callsign_lookup: Option<CallsignLookup>,
     vocoder: Codec,
     config: VoiceConfig,
     diagnostics: PttDiagnostics,
     cancel: CancellationToken,
 ) -> Result<(), VocoderFailed> {
+    let VoiceIo {
+        mut dmrd_in,
+        mut audio_in,
+        mut control_in,
+        outputs,
+    } = io;
     let mut m = ptt::PttMachine::new(
         config,
         diagnostics,
         vocoder,
-        audio_tx,
-        dmrd_out,
-        metadata_tx,
-        stats_tx,
+        outputs,
         callsign_lookup,
         cancel.clone(),
     );
@@ -311,15 +327,15 @@ pub async fn voice_task(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            event = control_rx.recv() => {
+            event = control_in.recv() => {
                 let Some(event) = event else { break };
                 m.on_control(event).await;
             }
-            pkt = dmrd_rx.recv() => {
+            pkt = dmrd_in.recv() => {
                 let Some(pkt) = pkt else { break };
                 m.on_dmrd(&pkt).await;
             }
-            frame = audio_rx.recv() => {
+            frame = audio_in.recv() => {
                 let Some(frame) = frame else { break };
                 m.on_audio(&frame).await;
             }

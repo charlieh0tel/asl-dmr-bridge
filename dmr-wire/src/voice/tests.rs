@@ -184,10 +184,12 @@ fn make_machine_with_config(
         cfg,
         PttDiagnostics::default(),
         codec,
-        audio_tx,
-        dmrd_out,
-        metadata_tx,
-        None,
+        VoiceOutputs {
+            audio: audio_tx,
+            dmrd: dmrd_out,
+            metadata: metadata_tx,
+            stats: None,
+        },
         callsign_lookup,
         CancellationToken::new(),
     );
@@ -363,10 +365,12 @@ async fn rx_seq_gap_counts_dropped_ambe_frames() {
         test_voice_config(),
         PttDiagnostics::default(),
         Codec::joint(StubVocoder),
-        audio_tx,
-        dmrd_out,
-        metadata_tx,
-        Some(stats_tx),
+        VoiceOutputs {
+            audio: audio_tx,
+            dmrd: dmrd_out,
+            metadata: metadata_tx,
+            stats: Some(stats_tx),
+        },
         None,
         CancellationToken::new(),
     );
@@ -598,10 +602,12 @@ fn make_machine_with_callsign(callsign: &str) -> TestMachine {
         cfg,
         PttDiagnostics::default(),
         Codec::joint(StubVocoder),
-        audio_tx,
-        dmrd_out,
-        metadata_tx,
-        None,
+        VoiceOutputs {
+            audio: audio_tx,
+            dmrd: dmrd_out,
+            metadata: metadata_tx,
+            stats: None,
+        },
         None,
         CancellationToken::new(),
     );
@@ -799,10 +805,12 @@ async fn rx_new_stream_header_ends_old_call_first() {
         test_voice_config(),
         PttDiagnostics::default(),
         Codec::split(Box::new(StubVocoder), Box::new(TailDecoder)),
-        audio_tx,
-        dmrd_out,
-        metadata_tx,
-        Some(stats_tx),
+        VoiceOutputs {
+            audio: audio_tx,
+            dmrd: dmrd_out,
+            metadata: metadata_tx,
+            stats: Some(stats_tx),
+        },
         None,
         CancellationToken::new(),
     );
@@ -1371,10 +1379,12 @@ fn make_machine_with_stats() -> (
         test_voice_config(),
         PttDiagnostics::default(),
         Codec::joint(StubVocoder),
-        audio_tx,
-        dmrd_out,
-        metadata_tx,
-        Some(stats_tx),
+        VoiceOutputs {
+            audio: audio_tx,
+            dmrd: dmrd_out,
+            metadata: metadata_tx,
+            stats: Some(stats_tx),
+        },
         None,
         CancellationToken::new(),
     );
@@ -1541,14 +1551,19 @@ impl Rig {
         let (dmrd_out_tx, dmrd_out) = outbound::channel(16);
         let (metadata_tx, _metadata_out) = mpsc::channel(16);
         let cancel = CancellationToken::new();
+        let io = VoiceIo {
+            dmrd_in: dmrd_rx,
+            audio_in: audio_rx,
+            control_in: control_rx,
+            outputs: VoiceOutputs {
+                audio: audio_tx,
+                dmrd: dmrd_out_tx,
+                metadata: metadata_tx,
+                stats: None,
+            },
+        };
         let handle = tokio::spawn(voice_task(
-            dmrd_rx,
-            audio_rx,
-            control_rx,
-            audio_tx,
-            dmrd_out_tx,
-            metadata_tx,
-            None,
+            io,
             None,
             codec,
             cfg,
@@ -1756,10 +1771,12 @@ async fn vocoder_panic_cancels_voice_task() {
         test_voice_config(),
         PttDiagnostics::default(),
         with_encoder(PanickingEncoder),
-        audio_tx,
-        dmrd_out,
-        metadata_tx,
-        None,
+        VoiceOutputs {
+            audio: audio_tx,
+            dmrd: dmrd_out,
+            metadata: metadata_tx,
+            stats: None,
+        },
         None,
         cancel.clone(),
     );
