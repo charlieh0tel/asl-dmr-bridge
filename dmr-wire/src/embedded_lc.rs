@@ -29,7 +29,7 @@ const RAW_BITS: usize = 128;
 const DATA_BITS: usize = 72;
 const ROW_BITS: usize = 16;
 const FRAGMENT_BITS: usize = 32;
-const FRAGMENT_BYTES: usize = FRAGMENT_BITS / 8;
+pub(crate) const FRAGMENT_BYTES: usize = FRAGMENT_BITS / 8;
 
 /// LCSS values per ETSI TS 102 361-1 section 9.3.5.
 pub(crate) const LCSS_FIRST: u8 = 1;
@@ -132,7 +132,7 @@ fn encode_raw(lc_bits: &[u8; DATA_BITS]) -> [u8; RAW_BITS] {
 /// (as 4-byte arrays, MSB-first).  fragments[0] is burst B, [1] is C,
 /// [2] is D, [3] is E.  Burst F has no fragment -- use LCSS_NULL and
 /// zeroed embedded bytes.
-pub fn build_fragments(lc_bits: &[u8; DATA_BITS]) -> [[u8; FRAGMENT_BYTES]; 4] {
+pub(crate) fn build_fragments(lc_bits: &[u8; DATA_BITS]) -> [[u8; FRAGMENT_BYTES]; 4] {
     let raw = encode_raw(lc_bits);
     let mut out = [[0u8; FRAGMENT_BYTES]; 4];
     for (n, fragment) in out.iter_mut().enumerate() {
@@ -150,7 +150,7 @@ pub fn build_fragments(lc_bits: &[u8; DATA_BITS]) -> [[u8; FRAGMENT_BYTES]; 4] {
 
 /// LCSS to use for embedded LC fragment `n` (0..4).  Fragment 0 is
 /// "first" (LCSS=1), 1 and 2 are "continuation" (3), 3 is "last" (2).
-pub fn lcss_for_fragment(n: usize) -> u8 {
+pub(crate) fn lcss_for_fragment(n: usize) -> u8 {
     match n {
         0 => LCSS_FIRST,
         1 | 2 => LCSS_CONTINUATION,

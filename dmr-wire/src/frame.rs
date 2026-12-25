@@ -97,7 +97,7 @@ fn unpack_dibits(frame: &AmbeFrame) -> [u8; DIBITS_PER_CODEWORD] {
 /// total per burst).  Each AmbeFrame holds the raw on-air dibit stream
 /// for that codeword (no deinterleave); the DV3000 chip does its own
 /// deinterleave and FEC internally.
-pub fn extract_ambe(data: &[u8; DMR_DATA_SIZE]) -> [AmbeFrame; 3] {
+pub(crate) fn extract_ambe(data: &[u8; DMR_DATA_SIZE]) -> [AmbeFrame; 3] {
     let dibits = burst_to_dibits(data);
 
     // Frame1: dibits 0..36
@@ -124,9 +124,9 @@ pub fn extract_ambe(data: &[u8; DMR_DATA_SIZE]) -> [AmbeFrame; 3] {
 /// of the sync placement in `assemble_burst`: returns the 6 bytes that
 /// occupy dibits 54..78 of the burst.
 ///
-/// No runtime consumer: used by encoder/decoder cross-check tests here
-/// and in `dmr-gateway`.
-pub fn extract_sync_section(data: &[u8; DMR_DATA_SIZE]) -> [u8; 6] {
+/// No runtime consumer: used by encoder/decoder cross-check tests.
+#[cfg(test)]
+pub(crate) fn extract_sync_section(data: &[u8; DMR_DATA_SIZE]) -> [u8; 6] {
     let dibits = burst_to_dibits(data);
     let split = DIBITS_PER_CODEWORD / 2;
     let sync_start = DIBITS_PER_CODEWORD + split;
@@ -145,7 +145,7 @@ pub fn extract_sync_section(data: &[u8; DMR_DATA_SIZE]) -> [u8; 6] {
 /// and a 6-byte (48-bit) SYNC/EMB pattern.  Inverse of extract_ambe.
 ///
 /// `sync` is 6 bytes = 24 dibits for the center SYNC/EMB section.
-pub fn assemble_burst(codewords: &[AmbeFrame; 3], sync: &[u8; 6]) -> [u8; DMR_DATA_SIZE] {
+pub(crate) fn assemble_burst(codewords: &[AmbeFrame; 3], sync: &[u8; 6]) -> [u8; DMR_DATA_SIZE] {
     let cw1 = unpack_dibits(&codewords[0]);
     let cw2 = unpack_dibits(&codewords[1]);
     let cw3 = unpack_dibits(&codewords[2]);
