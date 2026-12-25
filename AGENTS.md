@@ -11,6 +11,8 @@
   context before proposing changes.
 - Always list unresolved questions at end.
 - Keep documention (.md files) up to date with code changes.
+- Put large scratch files (captures, WAVs, model runs, venvs, build
+  logs) in `./work/` (gitignored), not `/tmp`.
 
 
 ## Revision Control
