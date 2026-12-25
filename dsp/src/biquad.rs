@@ -110,11 +110,6 @@ impl<const N: usize> PcmStage for BiquadCascade<N> {
 /// lp = butter(4, 3600, btype='low', fs=8000, output='sos')
 /// sos = np.vstack([hp, lp]).astype(np.float32)  # rows: b0 b1 b2 a0 a1 a2
 /// ```
-///
-// [TODO] @charlieh0tel: add a narrow CTCSS-PL notch (single biquad,
-// Q ~= 12) keyed on the operator's PL frequency.  Targets the PL
-// carrier without disturbing the voice band -- a less invasive
-// alternative to the HP/LP shaping above.
 pub fn pre_encode_voice_8khz() -> BiquadCascade<5> {
     BiquadCascade::new([
         Biquad::new(
