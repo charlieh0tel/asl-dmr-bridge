@@ -99,7 +99,8 @@ pub struct NeuralDecoderArgs {
     #[arg(long, alias = "decoder-model")]
     pub decoder_model_dir: Option<PathBuf>,
     /// Directory with the flat-binary GRU weight files (native-gru
-    /// step).
+    /// step); defaults to --decoder-model-dir (the bundled decoder
+    /// directories hold both).
     #[arg(long)]
     pub decoder_weights_dir: Option<PathBuf>,
     /// Neural decoder sampling temperature (0.0 = argmax).
@@ -118,18 +119,18 @@ impl NeuralDecoderArgs {
                 let model_dir = self.decoder_model_dir.clone().ok_or_else(|| {
                     VocoderError::Init("--decoder-model-dir required for the neural decoder".into())
                 })?;
-                NeuralDecoderSpec::new(
+                let weights_dir = self
+                    .decoder_weights_dir
+                    .clone()
+                    .unwrap_or_else(|| model_dir.clone());
+                let spec = NeuralDecoderSpec::new(
                     model_dir,
                     self.decoder_step,
-                    self.decoder_weights_dir.clone(),
+                    Some(weights_dir),
                     Some(self.sample_temperature),
                 )
-                .map(DecoderSpec::Neural)
-                .ok_or_else(|| {
-                    VocoderError::Init(
-                        "--decoder-weights-dir required for --decoder-step native-gru".into(),
-                    )
-                })
+                .expect("weights dir always given");
+                Ok(DecoderSpec::Neural(spec))
             }
             chip_kind => Ok(DecoderSpec::Chip(chip.chip_spec(chip_kind)?)),
         }
@@ -297,7 +298,8 @@ mod tests {
         let (encoder, decoder) = specs(&cli);
         assert!(encoder.is_err());
         assert!(decoder.is_err());
-        // native-gru (the default) needs weights even with a model dir.
+        // native-gru (the default) reads weights from the model dir
+        // when no weights dir is given.
         let cli = parse(&[
             "--encoder",
             "dynarmic",
@@ -306,7 +308,15 @@ mod tests {
             "--decoder-model",
             "models",
         ]);
-        assert!(specs(&cli).1.is_err());
+        let DecoderSpec::Neural(decoder) = specs(&cli).1.expect("neural decoder") else {
+            panic!("not neural");
+        };
+        assert_eq!(
+            decoder.step,
+            crate::spec::NeuralStepSpec::NativeGru {
+                weights_dir: PathBuf::from("models")
+            }
+        );
         let cli = parse(&[
             "--encoder",
             "dynarmic",
