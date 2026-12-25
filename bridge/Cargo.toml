@@ -19,7 +19,7 @@ neural = ["ambe/neural"]
 testing = ["ambe/testing"]
 
 [dependencies]
-ambe.workspace = true
+ambe = { workspace = true, features = ["serde"] }
 brandmeister-api.workspace = true
 dmr-subscriber.workspace = true
 dmr-types.workspace = true

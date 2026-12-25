@@ -30,5 +30,7 @@ tracing-subscriber.workspace = true
 dv3000-wire = { workspace = true, features = ["testing"] }
 
 [build-dependencies]
+# `build.rs` includes `src/cli.rs`, whose defaults come from `ambe::spec`.
+ambe.workspace = true
 clap = { workspace = true, features = ["derive", "std"] }
 clap_mangen = "0.3.0"

@@ -5,6 +5,17 @@ use std::time::Duration;
 use secrecy::ExposeSecret;
 use secrecy::SecretString;
 use serde::Deserialize;
+use serde::Deserializer;
+
+use ambe::spec::AmbeserverSpec;
+use ambe::spec::BackendKind;
+use ambe::spec::ChipSpec;
+use ambe::spec::CodecSpec;
+use ambe::spec::DecoderSpec;
+use ambe::spec::EncoderSpec;
+use ambe::spec::NeuralDecoderSpec;
+use ambe::spec::NeuralStep;
+use ambe::spec::ThumbDvSpec;
 
 use dmr_types::ColorCode;
 use dmr_types::DmrId;
@@ -83,12 +94,9 @@ pub(crate) enum ConfigError {
     #[error("brandmeister_api.api_key_file {path} has multiple lines; expected single-line JWT")]
     BrandmeisterApiKeyFileMultiline { path: PathBuf },
 
-    #[cfg(feature = "neural")]
-    #[error(
-        "[vocoder.neural] encoder_backend and decoder_backend cannot both be non-neural; \
-         use a dedicated backend instead"
-    )]
-    NeuralBothNonNeural,
+    /// A selected vocoder backend isn't compiled into this build.
+    #[error("[vocoder]")]
+    Vocoder(#[source] ambe::VocoderError),
 }
 
 /// Top-level configuration, mirrors DESIGN.md configuration schema.
@@ -97,7 +105,8 @@ pub(crate) enum ConfigError {
 pub(crate) struct Config {
     pub(crate) peer: PeerConfig,
     pub(crate) usrp: UsrpConfig,
-    pub(crate) vocoder: VocoderConfig,
+    #[serde(deserialize_with = "deserialize_vocoder")]
+    pub(crate) vocoder: CodecSpec,
     pub(crate) dmr: DmrConfig,
     pub(crate) network: NetworkConfig,
     /// Optional: enables Brandmeister API integration (anonymous peer
@@ -407,117 +416,148 @@ fn default_tx_prefill_frames() -> u32 {
     2
 }
 
-/// Vocoder backend selection.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum VocoderBackend {
-    #[serde(rename = "thumbdv")]
-    ThumbDV,
-    Ambeserver,
-    Neural,
-    Dynarmic,
-}
+// Config keys that select a backend, as named in error messages.
+const BACKEND_KEY: &str = "backend";
+const ENCODER_BACKEND_KEY: &str = "[vocoder.neural] encoder_backend";
+const DECODER_BACKEND_KEY: &str = "[vocoder.neural] decoder_backend";
 
-/// ThumbDV serial hardware configuration (`[vocoder.thumbdv]`).
-#[cfg(feature = "thumbdv")]
+/// `[vocoder]` as written in the config file.  Sub-sections for
+/// backends that aren't selected are optional (and still checked for
+/// shape) so switching `backend` doesn't force deleting them;
+/// `into_spec` requires the selected backend's sections at parse
+/// time.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ThumbDvConfig {
-    pub(crate) serial_port: String,
-    /// Serial baud rate; defaults to 460800 if absent.
-    pub(crate) serial_baud: Option<u32>,
-}
-
-/// AMBEserver UDP-proxy configuration (`[vocoder.ambeserver]`).
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct AmbeserverConfig {
-    pub(crate) host: String,
-    /// UDP port; defaults to 2460 if absent.
-    pub(crate) port: Option<u16>,
-}
-
-/// Encoder/decoder backend for one direction of the neural vocoder
-/// (`[vocoder.neural]`).
-#[cfg(feature = "neural")]
-#[derive(Debug, Deserialize, Clone, Copy)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum NeuralHalf {
-    Neural,
-    Dynarmic,
-    #[serde(rename = "thumbdv")]
-    ThumbDV,
-    Ambeserver,
-}
-
-/// Step kernel for the neural decoder (`[vocoder.neural.decoder]`).
-#[cfg(feature = "neural")]
-#[derive(Debug, Deserialize, Clone, Copy, Default)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum NeuralDecoderStep {
-    /// Native Rust GRU kernel (default); requires `weights_dir`.
-    #[default]
-    NativeGru,
-    /// ONNX step model via tract; requires `split_dir` to contain
-    /// `decoder_step.onnx`.
-    Onnx,
-}
-
-/// Neural decoder sub-configuration (`[vocoder.neural.decoder]`).
-/// Required when `decoder_backend = "neural"`.
-#[cfg(feature = "neural")]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct NeuralDecoderConfig {
-    /// Step kernel; defaults to `native_gru`.
-    #[serde(default)]
-    pub(crate) step: NeuralDecoderStep,
-    /// Directory containing `decoder_frame.onnx` (always required); also
-    /// needs `decoder_step.onnx` when `step = "onnx"`.
-    pub(crate) split_dir: std::path::PathBuf,
-    /// Directory containing flat-binary GRU weight files (`W_ir.bin`, etc.);
-    /// required when `step = "native_gru"` (the default).
-    pub(crate) weights_dir: Option<std::path::PathBuf>,
-    /// Softmax sampling temperature for the step kernel (0.0 = argmax).
-    /// Default 0.7; set to 0.0 to revert to legacy argmax behavior.
-    pub(crate) sample_temperature: Option<f32>,
+struct VocoderConfig {
+    backend: BackendKind,
+    /// `[vocoder.thumbdv]`: `backend` or a neural half = `thumbdv`.
+    thumbdv: Option<ThumbDvSpec>,
+    /// `[vocoder.ambeserver]`: `backend` or a neural half =
+    /// `ambeserver`.
+    ambeserver: Option<AmbeserverSpec>,
+    /// `[vocoder.neural]`: `backend = "neural"`.
+    neural: Option<NeuralVocoderConfig>,
 }
 
 /// Default for both halves: the in-process models, which need no
 /// hardware and no W+X memory (unlike dynarmic).
-#[cfg(feature = "neural")]
-fn default_neural_half() -> NeuralHalf {
-    NeuralHalf::Neural
+fn default_neural_half() -> BackendKind {
+    BackendKind::Neural
 }
 
 /// Neural vocoder configuration (`[vocoder.neural]`).  Both directions
-/// independently selectable.  At least one must be `neural` (validated
-/// at load time).
-#[cfg(feature = "neural")]
+/// independently selectable; at least one must be `neural`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NeuralVocoderConfig {
+struct NeuralVocoderConfig {
     /// Encoder backend; defaults to `neural`.
     #[serde(default = "default_neural_half")]
-    pub(crate) encoder_backend: NeuralHalf,
+    encoder_backend: BackendKind,
     /// Decoder backend; defaults to `neural`.
     #[serde(default = "default_neural_half")]
-    pub(crate) decoder_backend: NeuralHalf,
+    decoder_backend: BackendKind,
     /// ONNX model path; required when `encoder_backend = "neural"`.
-    pub(crate) encoder_model_path: Option<std::path::PathBuf>,
+    encoder_model_path: Option<PathBuf>,
     /// Decoder sub-config; required when `decoder_backend = "neural"`.
-    pub(crate) decoder: Option<NeuralDecoderConfig>,
+    decoder: Option<NeuralDecoderConfig>,
 }
 
+/// Neural decoder sub-configuration (`[vocoder.neural.decoder]`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct VocoderConfig {
-    pub(crate) backend: VocoderBackend,
-    #[cfg(feature = "thumbdv")]
-    pub(crate) thumbdv: Option<ThumbDvConfig>,
-    pub(crate) ambeserver: Option<AmbeserverConfig>,
-    #[cfg(feature = "neural")]
-    pub(crate) neural: Option<NeuralVocoderConfig>,
+struct NeuralDecoderConfig {
+    /// Step kernel; defaults to `native_gru`.
+    #[serde(default)]
+    step: NeuralStep,
+    /// Directory containing `decoder_frame.onnx` (always required); also
+    /// needs `decoder_step.onnx` when `step = "onnx"`.
+    split_dir: PathBuf,
+    /// Directory containing flat-binary GRU weight files (`W_ir.bin`, etc.);
+    /// required when `step = "native_gru"` (the default).
+    weights_dir: Option<PathBuf>,
+    /// Softmax sampling temperature for the step kernel (0.0 = argmax);
+    /// defaults to `ambe::spec::DEFAULT_SAMPLE_TEMPERATURE`.
+    sample_temperature: Option<f32>,
+}
+
+impl VocoderConfig {
+    fn into_spec(self) -> Result<CodecSpec, String> {
+        if self.backend != BackendKind::Neural {
+            return Ok(CodecSpec::Joint(self.chip_spec(self.backend, BACKEND_KEY)?));
+        }
+        let neural = self
+            .neural
+            .as_ref()
+            .ok_or("backend = \"neural\" requires [vocoder.neural]")?;
+        if neural.encoder_backend != BackendKind::Neural
+            && neural.decoder_backend != BackendKind::Neural
+        {
+            return Err(
+                "[vocoder.neural] encoder_backend and decoder_backend cannot both be \
+                        non-neural; use a dedicated backend instead"
+                    .into(),
+            );
+        }
+        let encoder = match neural.encoder_backend {
+            BackendKind::Neural => EncoderSpec::Neural {
+                model_path: neural.encoder_model_path.clone().ok_or(
+                    "[vocoder.neural] encoder_model_path required when \
+                     encoder_backend = \"neural\"",
+                )?,
+            },
+            kind => EncoderSpec::Chip(self.chip_spec(kind, ENCODER_BACKEND_KEY)?),
+        };
+        let decoder = match neural.decoder_backend {
+            BackendKind::Neural => {
+                let config = neural
+                    .decoder
+                    .as_ref()
+                    .ok_or("decoder_backend = \"neural\" requires [vocoder.neural.decoder]")?;
+                DecoderSpec::Neural(
+                    NeuralDecoderSpec::new(
+                        config.split_dir.clone(),
+                        config.step,
+                        config.weights_dir.clone(),
+                        config.sample_temperature,
+                    )
+                    .ok_or(
+                        "[vocoder.neural.decoder] weights_dir required when \
+                         step = \"native_gru\"",
+                    )?,
+                )
+            }
+            kind => DecoderSpec::Chip(self.chip_spec(kind, DECODER_BACKEND_KEY)?),
+        };
+        Ok(CodecSpec::Split { encoder, decoder })
+    }
+
+    /// The joint backend `kind` (selected by `key`) with its
+    /// sub-section.  `kind` is never `Neural`; callers handle it.
+    fn chip_spec(&self, kind: BackendKind, key: &str) -> Result<ChipSpec, String> {
+        let missing = |section: &str| format!("{key} = \"{kind}\" requires [vocoder.{section}]");
+        match kind {
+            BackendKind::Thumbdv => self
+                .thumbdv
+                .clone()
+                .map(ChipSpec::ThumbDv)
+                .ok_or_else(|| missing("thumbdv")),
+            BackendKind::Ambeserver => self
+                .ambeserver
+                .clone()
+                .map(ChipSpec::Ambeserver)
+                .ok_or_else(|| missing("ambeserver")),
+            BackendKind::Dynarmic => Ok(ChipSpec::Dynarmic),
+            BackendKind::Neural => unreachable!("neural is not a joint backend"),
+        }
+    }
+}
+
+/// Parse `[vocoder]` straight into the `ambe` spec, so a missing
+/// required sub-section is a config parse error.
+fn deserialize_vocoder<'de, D: Deserializer<'de>>(deserializer: D) -> Result<CodecSpec, D::Error> {
+    VocoderConfig::deserialize(deserializer)?
+        .into_spec()
+        .map_err(serde::de::Error::custom)
 }
 
 /// DMR call type: group or private.
@@ -635,7 +675,7 @@ pub(crate) struct NetworkConfig {
 pub(crate) struct RuntimeConfig {
     pub(crate) peer: PeerConfig,
     pub(crate) usrp: UsrpConfig,
-    pub(crate) vocoder: VocoderConfig,
+    pub(crate) vocoder: CodecSpec,
     pub(crate) dmr: DmrConfig,
     pub(crate) network: ResolvedNetworkConfig,
     pub(crate) brandmeister_api: Option<ResolvedBrandmeisterApiConfig>,
@@ -715,15 +755,7 @@ impl Config {
         if self.network.keepalive_missed_limit == 0 {
             return Err(ConfigError::KeepaliveMissedLimitZero);
         }
-        #[cfg(feature = "neural")]
-        if let VocoderBackend::Neural = self.vocoder.backend
-            && let Some(nc) = &self.vocoder.neural
-            && !matches!(nc.encoder_backend, NeuralHalf::Neural)
-            && !matches!(nc.decoder_backend, NeuralHalf::Neural)
-        {
-            return Err(ConfigError::NeuralBothNonNeural);
-        }
-        Ok(())
+        self.vocoder.check_compiled().map_err(ConfigError::Vocoder)
     }
 
     /// Stitch a parsed/validated `Config` together with externally-
@@ -980,7 +1012,10 @@ remote_host = "127.0.0.1"
 remote_port = 34002
 
 [vocoder]
-backend = "dynarmic"
+backend = "ambeserver"
+
+[vocoder.ambeserver]
+host = "127.0.0.1"
 
 [dmr]
 slot = 1
@@ -1142,8 +1177,207 @@ keepalive_missed_limit = 3
 
     #[test]
     fn unknown_vocoder_backend_is_parse_error() {
-        let text = MINIMAL.replace("backend = \"dynarmic\"", "backend = \"bogus\"");
+        let text = MINIMAL.replace("backend = \"ambeserver\"", "backend = \"bogus\"");
         assert!(matches!(parse(&text), Err(ConfigError::Parse { .. })));
+    }
+
+    /// `[vocoder]` block of `MINIMAL`; the vocoder tests swap it out.
+    const MINIMAL_VOCODER: &str = "[vocoder]\nbackend = \"ambeserver\"\n\n\
+                                   [vocoder.ambeserver]\nhost = \"127.0.0.1\"\n";
+
+    fn parse_vocoder(vocoder: &str) -> Result<CodecSpec, ConfigError> {
+        assert!(MINIMAL.contains(MINIMAL_VOCODER), "MINIMAL drifted");
+        parse(&MINIMAL.replace(MINIMAL_VOCODER, vocoder)).map(|config| config.vocoder)
+    }
+
+    /// Parse error whose message contains `want`.
+    fn assert_vocoder_parse_error(vocoder: &str, want: &str) {
+        match parse_vocoder(vocoder) {
+            Err(ConfigError::Parse { source, .. }) => {
+                let message = source.to_string();
+                assert!(message.contains(want), "{want:?} not in {message:?}");
+            }
+            other => panic!("expected parse error containing {want:?}, got {other:?}"),
+        }
+    }
+
+    const NEURAL_DECODER: &str = r#"
+[vocoder.neural.decoder]
+split_dir = "/models/dec"
+weights_dir = "/models/weights"
+"#;
+
+    #[test]
+    fn vocoder_ambeserver_port_defaults() {
+        assert_eq!(
+            parse_vocoder(MINIMAL_VOCODER).expect("parse"),
+            CodecSpec::Joint(ChipSpec::Ambeserver(AmbeserverSpec {
+                host: "127.0.0.1".into(),
+                port: ambe::spec::DEFAULT_AMBESERVER_PORT,
+            }))
+        );
+    }
+
+    #[test]
+    fn vocoder_thumbdv_baud_defaults() {
+        let spec = parse_vocoder(
+            "[vocoder]\nbackend = \"thumbdv\"\n[vocoder.thumbdv]\nserial_port = \"/dev/x\"\n",
+        );
+        if cfg!(feature = "thumbdv") {
+            assert_eq!(
+                spec.expect("parse"),
+                CodecSpec::Joint(ChipSpec::ThumbDv(ThumbDvSpec {
+                    serial_port: "/dev/x".into(),
+                    serial_baud: ambe::spec::DEFAULT_THUMBDV_BAUD,
+                }))
+            );
+        } else {
+            assert!(matches!(spec, Err(ConfigError::Vocoder(_))));
+        }
+    }
+
+    /// A backend this build lacks is a load-time config error, not a
+    /// runtime open failure.
+    #[test]
+    fn vocoder_dynarmic_needs_feature() {
+        let spec = parse_vocoder("[vocoder]\nbackend = \"dynarmic\"\n");
+        if cfg!(feature = "dynarmic") {
+            assert_eq!(spec.expect("parse"), CodecSpec::Joint(ChipSpec::Dynarmic));
+        } else {
+            assert!(matches!(
+                spec,
+                Err(ConfigError::Vocoder(ambe::VocoderError::NotCompiled(
+                    "dynarmic"
+                )))
+            ));
+        }
+    }
+
+    #[cfg(feature = "neural")]
+    #[test]
+    fn vocoder_neural_defaults() {
+        let text = format!(
+            "[vocoder]\nbackend = \"neural\"\n[vocoder.neural]\n\
+             encoder_model_path = \"/models/enc.onnx\"\n{NEURAL_DECODER}"
+        );
+        assert_eq!(
+            parse_vocoder(&text).expect("parse"),
+            CodecSpec::Split {
+                encoder: EncoderSpec::Neural {
+                    model_path: PathBuf::from("/models/enc.onnx"),
+                },
+                decoder: DecoderSpec::Neural(NeuralDecoderSpec {
+                    model_dir: PathBuf::from("/models/dec"),
+                    step: ambe::spec::NeuralStepSpec::NativeGru {
+                        weights_dir: PathBuf::from("/models/weights"),
+                    },
+                    sample_temperature: ambe::spec::DEFAULT_SAMPLE_TEMPERATURE,
+                }),
+            }
+        );
+    }
+
+    /// Old configs left sub-sections for other backends in place;
+    /// they still parse (and are ignored).
+    #[cfg(feature = "neural")]
+    #[test]
+    fn vocoder_unselected_sections_still_parse() {
+        let text = format!(
+            "[vocoder]\nbackend = \"neural\"\n\
+             [vocoder.thumbdv]\nserial_port = \"/dev/ttyUSB0\"\n\
+             [vocoder.ambeserver]\nhost = \"127.0.0.1\"\nport = 2460\n\
+             [vocoder.neural]\nencoder_backend = \"ambeserver\"\n\
+             decoder_backend = \"neural\"\n{NEURAL_DECODER}\
+             step = \"onnx\"\nsample_temperature = 0.0\n"
+        );
+        let CodecSpec::Split { encoder, decoder } = parse_vocoder(&text).expect("parse") else {
+            panic!("not split");
+        };
+        assert_eq!(
+            encoder,
+            EncoderSpec::Chip(ChipSpec::Ambeserver(AmbeserverSpec {
+                host: "127.0.0.1".into(),
+                port: 2460,
+            }))
+        );
+        let DecoderSpec::Neural(decoder) = decoder else {
+            panic!("not neural");
+        };
+        assert_eq!(decoder.step, ambe::spec::NeuralStepSpec::Onnx);
+        assert_eq!(decoder.sample_temperature, 0.0);
+    }
+
+    /// The shipped example's `[vocoder]` block (thumbdv, the other
+    /// sections commented out) still parses.
+    #[test]
+    fn config_example_vocoder_parses() {
+        let text = include_str!("../../config.example.toml");
+        let start = text.find("[vocoder]").expect("[vocoder] in example");
+        let end = text.find("[dmr]").expect("[dmr] in example");
+        let spec = parse_vocoder(&text[start..end]);
+        if cfg!(feature = "thumbdv") {
+            assert!(matches!(
+                spec.expect("example [vocoder] parses"),
+                CodecSpec::Joint(ChipSpec::ThumbDv(_))
+            ));
+        } else {
+            assert!(matches!(spec, Err(ConfigError::Vocoder(_))));
+        }
+    }
+
+    #[test]
+    fn vocoder_missing_sections_fail_at_parse() {
+        let cases = [
+            (
+                "[vocoder]\nbackend = \"thumbdv\"\n".to_string(),
+                "backend = \"thumbdv\" requires [vocoder.thumbdv]",
+            ),
+            (
+                "[vocoder]\nbackend = \"ambeserver\"\n".to_string(),
+                "backend = \"ambeserver\" requires [vocoder.ambeserver]",
+            ),
+            (
+                "[vocoder]\nbackend = \"neural\"\n".to_string(),
+                "requires [vocoder.neural]",
+            ),
+            (
+                "[vocoder]\nbackend = \"neural\"\n[vocoder.neural]\n\
+                 encoder_model_path = \"e.onnx\"\n"
+                    .to_string(),
+                "requires [vocoder.neural.decoder]",
+            ),
+            (
+                format!("[vocoder]\nbackend = \"neural\"\n[vocoder.neural]\n{NEURAL_DECODER}"),
+                "encoder_model_path required",
+            ),
+            (
+                "[vocoder]\nbackend = \"neural\"\n[vocoder.neural]\n\
+                 encoder_model_path = \"e.onnx\"\n\
+                 [vocoder.neural.decoder]\nsplit_dir = \"d\"\n"
+                    .to_string(),
+                "weights_dir required",
+            ),
+            (
+                format!(
+                    "[vocoder]\nbackend = \"neural\"\n[vocoder.neural]\n\
+                     encoder_backend = \"thumbdv\"\n{NEURAL_DECODER}"
+                ),
+                "encoder_backend = \"thumbdv\" requires [vocoder.thumbdv]",
+            ),
+            (
+                "[vocoder]\nbackend = \"neural\"\n[vocoder.neural]\n\
+                 encoder_backend = \"dynarmic\"\ndecoder_backend = \"dynarmic\"\n"
+                    .to_string(),
+                "cannot both be non-neural",
+            ),
+            (
+                "[vocoder]\nbackend = \"dynarmic\"\n[vocoder.nueral]\n".to_string(),
+                "unknown field",
+            ),
+        ];
+        for (vocoder, want) in cases {
+            assert_vocoder_parse_error(&vocoder, want);
+        }
     }
 
     #[test]

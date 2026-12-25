@@ -79,7 +79,8 @@ bundle.
 The pre-built `.deb` does not include the `dynarmic` backend
 (`backend = "dynarmic"` or `encoder_backend`/`decoder_backend =
 "dynarmic"`); build from source with `--features dynarmic` (see
-[Local build](#local-build)).  It also requires write+execute memory
+[Local build](#local-build)); selecting it in a build without the
+feature is a config error (exit 78).  It also requires write+execute memory
 mappings for its JIT code cache.  The shipped unit has
 `MemoryDenyWriteExecute=yes`, which blocks this (the bridge dies with
 SIGSEGV at startup).  A ready-made drop-in ships at:

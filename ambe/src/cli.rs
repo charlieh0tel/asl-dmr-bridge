@@ -1,81 +1,149 @@
-//! Shared `clap` args for selecting and opening vocoder backends.
+//! Shared `clap` args that map onto `crate::spec`, so every tool
+//! spells backend selection the same way.  Flatten the pieces a tool
+//! needs:
 //!
-//! `ChipBackendArgs` is `#[derive(Args)]` so callers can flatten it
-//! into their own clap-derive struct and get a consistent
-//! `--backend / --ambeserver / --serial / --baud / --gain-in /
-//! --gain-out` surface across tools.
+//! - `ChipArgs`: `--serial / --baud / --ambeserver` connection
+//!   settings for the chip backends.
+//! - `NeuralEncoderArgs`: `--encoder-model`.
+//! - `NeuralDecoderArgs`: `--decoder-step / --decoder-model-dir /
+//!   --decoder-weights-dir / --sample-temperature`.
+//! - `ChipClientArgs`: `--backend` + `ChipArgs` + gain, for tools that
+//!   drive a chip through `ChipClient` (rate / gain control).
 //!
-//! `NeuralDecoderArgs` covers the two neural decoder variants (ONNX step
-//! and native GRU step) along with the model/weight paths they require.
-//! Flatten it when a tool accepts `--decoder neural`.
-//!
-//! Two factory methods cover the two consumer shapes:
-//! - `open_vocoder()` for tools doing routine PCM <-> AMBE+2 transcode
-//!   (returns a `Codec`; supports ambeserver / thumbdv).
-//! - `open_chip_client()` for tools that need rate / gain control
-//!   (returns `Box<dyn ChipClient>`).
+//! Defaults come from the `crate::spec` constants.
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Args;
-use clap::ValueEnum;
 
-use crate::Codec;
 use crate::VocoderError;
-use crate::ambeserver::AmbeServerClient;
 use crate::chip::ChipClient;
+use crate::spec::AmbeserverSpec;
+use crate::spec::BackendKind;
+use crate::spec::ChipSpec;
+use crate::spec::DEFAULT_SAMPLE_TEMPERATURE;
+use crate::spec::DEFAULT_SERIAL_PORT;
+use crate::spec::DEFAULT_THUMBDV_BAUD;
+use crate::spec::DecoderSpec;
+use crate::spec::EncoderSpec;
+use crate::spec::NeuralDecoderSpec;
+use crate::spec::NeuralStep;
+use crate::spec::ThumbDvSpec;
 
-/// Which step implementation to use inside the neural decoder.
-/// Matches the `step` key in `[vocoder.neural.decoder]` config.
-#[derive(ValueEnum, Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NeuralDecoderStep {
-    /// ONNX step model (default).
-    #[default]
-    Onnx,
-    /// Native Rust GRU step (requires --decoder-weights-dir).
-    NativeGru,
+/// Connection settings for the chip backends; each applies only when
+/// that backend is selected.
+#[derive(Args, Clone, Debug)]
+pub struct ChipArgs {
+    /// ThumbDV serial device path.
+    #[arg(long, default_value = DEFAULT_SERIAL_PORT)]
+    pub serial: String,
+    /// ThumbDV serial baud rate.
+    #[arg(long, default_value_t = DEFAULT_THUMBDV_BAUD)]
+    pub baud: u32,
+    /// AMBEserver address, host[:port].
+    #[arg(long, default_value_t = AmbeserverSpec::default())]
+    pub ambeserver: AmbeserverSpec,
 }
 
-/// Clap args for the neural decoder half of a vocoder.
-/// Flatten into any tool that accepts `--decoder neural`.
+impl ChipArgs {
+    /// `Err` for `BackendKind::Neural`, which isn't a chip backend.
+    pub fn chip_spec(&self, kind: BackendKind) -> Result<ChipSpec, VocoderError> {
+        match kind {
+            BackendKind::Thumbdv => Ok(ChipSpec::ThumbDv(ThumbDvSpec {
+                serial_port: self.serial.clone(),
+                serial_baud: self.baud,
+            })),
+            BackendKind::Ambeserver => Ok(ChipSpec::Ambeserver(self.ambeserver.clone())),
+            BackendKind::Dynarmic => Ok(ChipSpec::Dynarmic),
+            BackendKind::Neural => Err(VocoderError::Init(
+                "neural is not a joint (chip) backend".into(),
+            )),
+        }
+    }
+}
+
+/// Neural encoder settings.
+#[derive(Args, Clone, Debug)]
+pub struct NeuralEncoderArgs {
+    /// ONNX model file for the neural encoder.
+    #[arg(long)]
+    pub encoder_model: Option<PathBuf>,
+}
+
+impl NeuralEncoderArgs {
+    pub fn encoder_spec(
+        &self,
+        kind: BackendKind,
+        chip: &ChipArgs,
+    ) -> Result<EncoderSpec, VocoderError> {
+        match kind {
+            BackendKind::Neural => {
+                let model_path = self.encoder_model.clone().ok_or_else(|| {
+                    VocoderError::Init("--encoder-model required for the neural encoder".into())
+                })?;
+                Ok(EncoderSpec::Neural { model_path })
+            }
+            chip_kind => Ok(EncoderSpec::Chip(chip.chip_spec(chip_kind)?)),
+        }
+    }
+}
+
+/// Neural decoder settings.
 #[derive(Args, Clone, Debug)]
 pub struct NeuralDecoderArgs {
-    /// Neural step implementation (onnx or native-gru).
+    /// Neural decoder step kernel.
     #[arg(long, value_enum, default_value_t)]
-    pub decoder_step: NeuralDecoderStep,
-    /// Directory containing decoder_frame.onnx (and decoder_step.onnx when step = onnx).
-    #[arg(long)]
+    pub decoder_step: NeuralStep,
+    /// Directory with decoder_frame.onnx (and decoder_step.onnx for
+    /// the onnx step).
+    #[arg(long, alias = "decoder-model")]
     pub decoder_model_dir: Option<PathBuf>,
-    /// Directory with flat-binary GRU weight files (required when step = native-gru).
+    /// Directory with the flat-binary GRU weight files (native-gru
+    /// step).
     #[arg(long)]
     pub decoder_weights_dir: Option<PathBuf>,
+    /// Neural decoder sampling temperature (0.0 = argmax).
+    #[arg(long, default_value_t = DEFAULT_SAMPLE_TEMPERATURE)]
+    pub sample_temperature: f32,
 }
 
-const DEFAULT_AMBESERVER: &str = "127.0.0.1:2460";
-const DEFAULT_SERIAL: &str = "/dev/ttyUSB0";
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, ValueEnum)]
-pub enum Backend {
-    #[default]
-    Ambeserver,
-    ThumbDV,
+impl NeuralDecoderArgs {
+    pub fn decoder_spec(
+        &self,
+        kind: BackendKind,
+        chip: &ChipArgs,
+    ) -> Result<DecoderSpec, VocoderError> {
+        match kind {
+            BackendKind::Neural => {
+                let model_dir = self.decoder_model_dir.clone().ok_or_else(|| {
+                    VocoderError::Init("--decoder-model-dir required for the neural decoder".into())
+                })?;
+                NeuralDecoderSpec::new(
+                    model_dir,
+                    self.decoder_step,
+                    self.decoder_weights_dir.clone(),
+                    Some(self.sample_temperature),
+                )
+                .map(DecoderSpec::Neural)
+                .ok_or_else(|| {
+                    VocoderError::Init(
+                        "--decoder-weights-dir required for --decoder-step native-gru".into(),
+                    )
+                })
+            }
+            chip_kind => Ok(DecoderSpec::Chip(chip.chip_spec(chip_kind)?)),
+        }
+    }
 }
 
+/// Chip selection plus gain, for `ChipClient` tools.
 #[derive(Args, Clone, Debug)]
-pub struct ChipBackendArgs {
-    /// Vocoder backend.
-    #[arg(long, value_enum, default_value_t = Backend::Ambeserver)]
-    pub backend: Backend,
-    /// AMBEserver UDP address (used when backend = ambeserver).
-    #[arg(long, default_value = DEFAULT_AMBESERVER)]
-    pub ambeserver: String,
-    /// Serial device path (used when backend = thumbdv).
-    #[arg(long, default_value = DEFAULT_SERIAL)]
-    pub serial: String,
-    /// Serial baud rate; defaults to 460800 when omitted.
-    #[arg(long)]
-    pub baud: Option<u32>,
+pub struct ChipClientArgs {
+    /// Chip backend (thumbdv or ambeserver).
+    #[arg(long, value_enum, default_value_t = BackendKind::Ambeserver)]
+    pub backend: BackendKind,
+    #[command(flatten)]
+    pub chip: ChipArgs,
     /// Encoder input gain in dB; clamped to chip range.
     #[arg(long, allow_hyphen_values = true)]
     pub gain_in: Option<i8>,
@@ -84,9 +152,10 @@ pub struct ChipBackendArgs {
     pub gain_out: Option<i8>,
 }
 
-impl ChipBackendArgs {
+impl ChipClientArgs {
     /// Returns `Some((in, out))` when the user passed at least one of
     /// `--gain-in` / `--gain-out`; the unspecified side defaults to 0.
+    #[must_use]
     pub fn gain(&self) -> Option<(i8, i8)> {
         match (self.gain_in, self.gain_out) {
             (None, None) => None,
@@ -94,54 +163,11 @@ impl ChipBackendArgs {
         }
     }
 
-    fn parse_ambeserver(&self) -> Result<SocketAddr, VocoderError> {
-        self.ambeserver
-            .parse()
-            .map_err(|e| VocoderError::Init(format!("parse --ambeserver {}: {e}", self.ambeserver)))
-    }
-
-    pub fn open_vocoder(&self) -> Result<Codec, VocoderError> {
-        let mut vocoder = match self.backend {
-            Backend::Ambeserver => crate::open_ambeserver(self.parse_ambeserver()?)?,
-            Backend::ThumbDV => {
-                #[cfg(feature = "thumbdv")]
-                {
-                    crate::open_thumbdv(&self.serial, self.baud)?
-                }
-                #[cfg(not(feature = "thumbdv"))]
-                return Err(VocoderError::Init(
-                    "thumbdv backend not compiled (build with --features thumbdv)".into(),
-                ));
-            }
-        };
-        if let Some((in_db, out_db)) = self.gain() {
-            vocoder.set_gain(dsp::dB(f32::from(in_db)), dsp::dB(f32::from(out_db)))?;
-        }
-        Ok(vocoder)
-    }
-
     /// Open as a low-level `ChipClient`.  Gain is *not* auto-applied:
     /// the caller likely calls `reset()` mid-session, which wipes
     /// gain.  Use `apply_gain` after each reset instead.
     pub fn open_chip_client(&self) -> Result<Box<dyn ChipClient>, VocoderError> {
-        match self.backend {
-            Backend::Ambeserver => Ok(Box::new(AmbeServerClient::connect(
-                self.parse_ambeserver()?,
-            )?)),
-            Backend::ThumbDV => {
-                #[cfg(feature = "thumbdv")]
-                {
-                    Ok(Box::new(crate::thumbdv::ThumbDvClient::open(
-                        &self.serial,
-                        self.baud,
-                    )?))
-                }
-                #[cfg(not(feature = "thumbdv"))]
-                Err(VocoderError::Init(
-                    "thumbdv backend not compiled (build with --features thumbdv)".into(),
-                ))
-            }
-        }
+        self.chip.chip_spec(self.backend)?.open_client()
     }
 
     /// Apply configured gain to a `ChipClient`.  No-op when neither
@@ -152,5 +178,145 @@ impl ChipBackendArgs {
             client.set_gain(i, o)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[arg(long, value_enum)]
+        encoder: BackendKind,
+        #[arg(long, value_enum)]
+        decoder: BackendKind,
+        #[command(flatten)]
+        chip: ChipArgs,
+        #[command(flatten)]
+        neural_encoder: NeuralEncoderArgs,
+        #[command(flatten)]
+        neural_decoder: NeuralDecoderArgs,
+    }
+
+    fn parse(args: &[&str]) -> TestCli {
+        TestCli::try_parse_from(std::iter::once("test").chain(args.iter().copied())).expect("parse")
+    }
+
+    fn specs(
+        cli: &TestCli,
+    ) -> (
+        Result<EncoderSpec, VocoderError>,
+        Result<DecoderSpec, VocoderError>,
+    ) {
+        (
+            cli.neural_encoder.encoder_spec(cli.encoder, &cli.chip),
+            cli.neural_decoder.decoder_spec(cli.decoder, &cli.chip),
+        )
+    }
+
+    #[test]
+    fn chip_defaults() {
+        let cli = parse(&["--encoder", "thumbdv", "--decoder", "ambeserver"]);
+        let (encoder, decoder) = specs(&cli);
+        assert_eq!(
+            encoder.expect("thumbdv"),
+            EncoderSpec::Chip(ChipSpec::ThumbDv(ThumbDvSpec {
+                serial_port: DEFAULT_SERIAL_PORT.to_string(),
+                serial_baud: DEFAULT_THUMBDV_BAUD,
+            }))
+        );
+        assert_eq!(
+            decoder.expect("ambeserver"),
+            DecoderSpec::Chip(ChipSpec::Ambeserver(AmbeserverSpec::default()))
+        );
+    }
+
+    #[test]
+    fn baud_and_ambeserver_are_honored() {
+        let cli = parse(&[
+            "--encoder",
+            "thumbdv",
+            "--decoder",
+            "ambeserver",
+            "--baud",
+            "230400",
+            "--ambeserver",
+            "10.0.0.1:2461",
+        ]);
+        let (encoder, decoder) = specs(&cli);
+        let EncoderSpec::Chip(ChipSpec::ThumbDv(thumbdv)) = encoder.expect("thumbdv") else {
+            panic!("not thumbdv");
+        };
+        assert_eq!(thumbdv.serial_baud, 230_400);
+        let DecoderSpec::Chip(ChipSpec::Ambeserver(ambeserver)) = decoder.expect("ambeserver")
+        else {
+            panic!("not ambeserver");
+        };
+        assert_eq!(ambeserver.to_string(), "10.0.0.1:2461");
+    }
+
+    #[test]
+    fn neural_decoder_defaults_to_native_gru_with_separate_dirs() {
+        let cli = parse(&[
+            "--encoder",
+            "neural",
+            "--decoder",
+            "neural",
+            "--encoder-model",
+            "enc.onnx",
+            "--decoder-model-dir",
+            "models",
+            "--decoder-weights-dir",
+            "weights",
+        ]);
+        let (encoder, decoder) = specs(&cli);
+        assert_eq!(
+            encoder.expect("neural encoder"),
+            EncoderSpec::Neural {
+                model_path: PathBuf::from("enc.onnx")
+            }
+        );
+        assert_eq!(
+            decoder.expect("neural decoder"),
+            DecoderSpec::Neural(NeuralDecoderSpec {
+                model_dir: PathBuf::from("models"),
+                step: crate::spec::NeuralStepSpec::NativeGru {
+                    weights_dir: PathBuf::from("weights")
+                },
+                sample_temperature: DEFAULT_SAMPLE_TEMPERATURE,
+            })
+        );
+    }
+
+    #[test]
+    fn neural_requires_paths() {
+        let cli = parse(&["--encoder", "neural", "--decoder", "neural"]);
+        let (encoder, decoder) = specs(&cli);
+        assert!(encoder.is_err());
+        assert!(decoder.is_err());
+        // native-gru (the default) needs weights even with a model dir.
+        let cli = parse(&[
+            "--encoder",
+            "dynarmic",
+            "--decoder",
+            "neural",
+            "--decoder-model",
+            "models",
+        ]);
+        assert!(specs(&cli).1.is_err());
+        let cli = parse(&[
+            "--encoder",
+            "dynarmic",
+            "--decoder",
+            "neural",
+            "--decoder-model-dir",
+            "models",
+            "--decoder-step",
+            "onnx",
+        ]);
+        assert!(specs(&cli).1.is_ok());
     }
 }

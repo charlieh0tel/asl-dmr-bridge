@@ -56,7 +56,8 @@ remote_port = 34002
 # tx_prefill_frames = 2         # default
 
 
-# AMBE codec backend.
+# AMBE codec backend.  The selected backend's sections below are
+# checked at load; sections for other backends may stay in place.
 [vocoder]
 # `dynarmic` (standalone or as encoder/decoder_backend) is NOT in the
 # pre-built debs: build from source with `--features dynarmic`, AND

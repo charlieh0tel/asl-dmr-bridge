@@ -18,6 +18,10 @@
 //! /tmp/cross_loopback_<encode>_<decode>.wav.
 
 use ambe::Codec;
+use ambe::spec::ChipSpec;
+use ambe::spec::CodecSpec;
+use ambe::spec::DecoderSpec;
+use ambe::spec::EncoderSpec;
 use dmr_types::AmbeFrame;
 use dmr_types::PCM_SAMPLES;
 use dmr_types::PcmFrame;
@@ -25,7 +29,7 @@ use hound::SampleFormat;
 use hound::WavReader;
 use hound::WavSpec;
 use hound::WavWriter;
-use std::path::Path;
+use std::path::PathBuf;
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -96,10 +100,16 @@ fn open_backend(spec: &str) -> anyhow::Result<Codec> {
         return Ok(ambe::open_dynarmic());
     }
     if let Some(path) = spec.strip_prefix("thumbdv:") {
-        return Ok(ambe::open_thumbdv(path, None)?);
+        return Ok(ambe::open_thumbdv(path, ambe::spec::DEFAULT_THUMBDV_BAUD)?);
     }
     if let Some(path) = spec.strip_prefix("neural:") {
-        return Ok(ambe::open_neural(Path::new(path))?);
+        let spec = CodecSpec::Split {
+            encoder: EncoderSpec::Neural {
+                model_path: PathBuf::from(path),
+            },
+            decoder: DecoderSpec::Chip(ChipSpec::Dynarmic),
+        };
+        return Ok(spec.open()?);
     }
     if let Some(addr) = spec.strip_prefix("udp:") {
         let sock_addr: std::net::SocketAddr = addr

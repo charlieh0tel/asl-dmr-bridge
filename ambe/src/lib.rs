@@ -7,6 +7,7 @@ pub(crate) mod dynarmic;
 pub(crate) mod gru;
 #[cfg(feature = "neural")]
 pub(crate) mod neural;
+pub mod spec;
 #[cfg(feature = "thumbdv")]
 pub(crate) mod thumbdv;
 pub(crate) mod udp_dv;
@@ -58,6 +59,10 @@ pub enum VocoderError {
     /// or its result discarded.
     #[error("cancelled")]
     Cancelled,
+    /// The selected backend's cargo feature (named) is off in this
+    /// build.
+    #[error("{0} backend not compiled (build with --features {0})")]
+    NotCompiled(&'static str),
 }
 
 impl From<TransportError> for VocoderError {
@@ -273,10 +278,9 @@ pub fn open_ambeserver(addr: std::net::SocketAddr) -> Result<Codec, VocoderError
 }
 
 /// Construct a ThumbDV (DVSI AMBE-3000R over FTDI serial) backend.
-/// `baud` defaults to 460800 if `None`.  Use `Codec::set_gain` to
-/// apply non-default gain.
+/// Use `Codec::set_gain` to apply non-default gain.
 #[cfg(feature = "thumbdv")]
-pub fn open_thumbdv(port: &str, baud: Option<u32>) -> Result<Codec, VocoderError> {
+pub fn open_thumbdv(port: &str, baud: u32) -> Result<Codec, VocoderError> {
     Ok(Codec::joint(thumbdv::ThumbDv::open(port, baud)?))
 }
 
@@ -292,15 +296,6 @@ pub fn open_dynarmic() -> Codec {
 #[cfg(feature = "neural")]
 pub fn open_neural_encoder(model_path: &std::path::Path) -> Result<Box<dyn Encoder>, VocoderError> {
     Ok(Box::new(neural::NeuralEncoder::open(model_path)?))
-}
-
-/// Neural encoder from an ONNX model file, dynarmic decoder.
-#[cfg(all(feature = "neural", feature = "dynarmic"))]
-pub fn open_neural(model_path: &std::path::Path) -> Result<Codec, VocoderError> {
-    Ok(Codec::split(
-        open_neural_encoder(model_path)?,
-        open_dynarmic().into_decoder(),
-    ))
 }
 
 /// Construct a neural decoder from split frame+step ONNX models.
@@ -336,6 +331,13 @@ pub fn open_native_gru_decoder(
     )?))
 }
 
+/// Frame-conditioning model file name in a neural decoder directory.
+#[cfg(feature = "neural")]
+const DECODER_FRAME_MODEL: &str = "decoder_frame.onnx";
+/// ONNX step model file name in a neural decoder directory.
+#[cfg(feature = "neural")]
+const DECODER_STEP_MODEL: &str = "decoder_step.onnx";
+
 /// Like `open_neural_decoder`, but derives the two model paths from a
 /// directory that contains `decoder_frame.onnx` and `decoder_step.onnx`.
 #[cfg(feature = "neural")]
@@ -344,23 +346,8 @@ pub fn open_neural_decoder_from_dir(
     sample_temperature: f32,
 ) -> Result<Box<dyn Decoder>, VocoderError> {
     open_neural_decoder(
-        &dir.join("decoder_frame.onnx"),
-        &dir.join("decoder_step.onnx"),
-        sample_temperature,
-    )
-}
-
-/// Like `open_native_gru_decoder`, but derives the frame model path from
-/// `model_dir` (expecting `decoder_frame.onnx` there).
-#[cfg(feature = "neural")]
-pub fn open_native_gru_decoder_from_dirs(
-    model_dir: &std::path::Path,
-    weights_dir: &std::path::Path,
-    sample_temperature: f32,
-) -> Result<Box<dyn Decoder>, VocoderError> {
-    open_native_gru_decoder(
-        &model_dir.join("decoder_frame.onnx"),
-        weights_dir,
+        &dir.join(DECODER_FRAME_MODEL),
+        &dir.join(DECODER_STEP_MODEL),
         sample_temperature,
     )
 }

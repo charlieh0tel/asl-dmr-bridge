@@ -24,6 +24,10 @@ use std::net::UdpSocket;
 use std::time::Duration;
 use std::time::Instant;
 
+use ambe::spec::ChipSpec;
+use ambe::spec::CodecSpec;
+use ambe::spec::DecoderSpec;
+use ambe::spec::EncoderSpec;
 use anyhow::Context;
 use anyhow::Result;
 use clap::Parser;
@@ -74,46 +78,44 @@ fn describe_control(buf: &[u8]) -> Option<String> {
 }
 
 fn make_backend(args: &Args) -> Result<Box<dyn Backend>> {
-    match args.backend {
-        #[cfg(feature = "thumbdv")]
-        cli::Backend::Thumbdv => {
-            let serial = args
-                .serial
-                .as_deref()
-                .context("--backend thumbdv requires --serial")?;
-            let b = backend::thumbdv::ThumbDvBackend::open(serial, args.baud)?;
-            info!(serial = %serial, baud = args.baud, "thumbdv backend opened");
-            Ok(Box::new(b))
-        }
-        #[cfg(not(feature = "thumbdv"))]
-        cli::Backend::Thumbdv => {
-            anyhow::bail!("thumbdv backend not compiled (build with --features thumbdv)")
-        }
-        #[cfg(feature = "dynarmic")]
-        cli::Backend::Dynarmic => {
-            let v = ambe::open_dynarmic();
-            info!("dynarmic backend opened");
-            Ok(Box::new(backend::soft::SoftBackend::new(v, "dynarmic")))
-        }
-        #[cfg(not(feature = "dynarmic"))]
-        cli::Backend::Dynarmic => {
-            anyhow::bail!("dynarmic backend not compiled (build with --features dynarmic)")
-        }
-        #[cfg(feature = "neural")]
-        cli::Backend::Neural => {
-            let path = args
-                .model_path
-                .as_deref()
-                .context("--backend neural requires --model-path")?;
-            let v = ambe::open_neural(path)?;
-            info!(model = %path.display(), "neural backend opened");
-            Ok(Box::new(backend::soft::SoftBackend::new(v, "neural")))
-        }
-        #[cfg(not(feature = "neural"))]
-        cli::Backend::Neural => {
-            anyhow::bail!("neural backend not compiled (build with --features neural)")
-        }
-    }
+    let spec = match args.backend {
+        cli::Backend::Thumbdv => return open_thumbdv(args),
+        cli::Backend::Dynarmic => CodecSpec::Joint(ChipSpec::Dynarmic),
+        // Decode delegates to dynarmic.
+        cli::Backend::Neural => CodecSpec::Split {
+            encoder: EncoderSpec::Neural {
+                model_path: args
+                    .model_path
+                    .clone()
+                    .context("--backend neural requires --model-path")?,
+            },
+            decoder: DecoderSpec::Chip(ChipSpec::Dynarmic),
+        },
+    };
+    // PRODID / log label: the encoding backend.
+    let label = match &spec {
+        CodecSpec::Joint(chip) => chip.kind().name(),
+        CodecSpec::Split { encoder, .. } => encoder.kind().name(),
+    };
+    let vocoder = spec.open()?;
+    info!(backend = label, "software backend opened");
+    Ok(Box::new(backend::soft::SoftBackend::new(vocoder, label)))
+}
+
+#[cfg(feature = "thumbdv")]
+fn open_thumbdv(args: &Args) -> Result<Box<dyn Backend>> {
+    let serial = args
+        .serial
+        .as_deref()
+        .context("--backend thumbdv requires --serial")?;
+    let b = backend::thumbdv::ThumbDvBackend::open(serial, args.baud)?;
+    info!(serial = %serial, baud = args.baud, "thumbdv backend opened");
+    Ok(Box::new(b))
+}
+
+#[cfg(not(feature = "thumbdv"))]
+fn open_thumbdv(_args: &Args) -> Result<Box<dyn Backend>> {
+    Err(ambe::VocoderError::NotCompiled("thumbdv").into())
 }
 
 fn run(args: Args) -> Result<()> {

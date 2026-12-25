@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ambe::chip::ChipClient;
-use ambe::cli::ChipBackendArgs;
+use ambe::cli::ChipClientArgs;
 use clap::Parser;
 use dmr_types::PCM_SAMPLES;
 use dv3000_wire::rates::RATEP_DMR;
@@ -38,7 +38,7 @@ struct Args {
     /// Output prefix; writes <prefix>.{pcm,coded72,raw49}.
     prefix: PathBuf,
     #[command(flatten)]
-    backend: ChipBackendArgs,
+    backend: ChipClientArgs,
 }
 
 fn read_pcm_frames(path: &Path) -> Result<Vec<[i16; PCM_SAMPLES]>, String> {
@@ -68,7 +68,7 @@ fn read_pcm_frames(path: &Path) -> Result<Vec<[i16; PCM_SAMPLES]>, String> {
 
 fn encode_pass(
     client: &mut dyn ChipClient,
-    backend: &ChipBackendArgs,
+    backend: &ChipClientArgs,
     ratep: &[u8; 12],
     expected_bits: u8,
     expected_bytes: usize,

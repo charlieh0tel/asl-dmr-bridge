@@ -10,7 +10,6 @@ use anyhow::Result;
 #[cfg(feature = "thumbdv")]
 pub(crate) mod thumbdv;
 
-#[cfg(any(feature = "dynarmic", feature = "neural"))]
 pub(crate) mod soft;
 
 pub(crate) trait Backend {
