@@ -1,14 +1,13 @@
-//! Shared on-air DMR ID newtypes.
+//! Shared on-air DMR ID newtypes and repeater-identity values.
 //!
-//! Foundational layer underneath dmr-wire (L2/burst/FEC) and
-//! dmr-events (call-metadata events): the IDs that cross every
-//! layer's boundaries.  Each type validates its range via `TryFrom`;
-//! `Deserialize` delegates to `TryFrom` so config-load and
-//! programmatic construction share one source of truth.
-//!
-//! `Frequency` and `Callsign` deliberately stay in the binary --
-//! both encode RPTC wire-format details (9-digit zero-padded
-//! decimal, 8-char ASCII) that aren't shared across crates.
+//! Foundational layer underneath dmr-wire (L2/burst/FEC, Homebrew
+//! framing) and dmr-events (call-metadata events): the IDs that cross
+//! every layer's boundaries, plus the validated repeater fields
+//! (`Frequency`, `Callsign`, `Latitude`, `Longitude`) the bridge config
+//! loads and `dmr_wire::homebrew` writes into RPTC.  Each type
+//! validates its range via `TryFrom`; `Deserialize` delegates to
+//! `TryFrom` so config-load and programmatic construction share one
+//! source of truth.
 
 use std::fmt;
 
@@ -25,6 +24,13 @@ pub const REPEATER_ID_WIRE_LEN: usize = 4;
 const MAX_24BIT: u32 = 0x00FF_FFFF;
 const MAX_COLOR_CODE: u8 = 15;
 const DEFAULT_COLOR_CODE: u8 = 1;
+/// Decimal digits of the RPTC frequency fields.
+const FREQ_DIGITS: usize = 9;
+const MAX_FREQ_HZ: u32 = 999_999_999;
+/// Longest callsign the RPTC callsign field holds.
+const MAX_CALLSIGN_LEN: usize = 8;
+const MAX_LATITUDE_DEGREES: f64 = 90.0;
+const MAX_LONGITUDE_DEGREES: f64 = 180.0;
 
 /// Low 3 bytes of `v`, big-endian.  Callers pass values whose range
 /// was checked against `MAX_24BIT` at construction.
@@ -36,7 +42,7 @@ fn to_be_bytes_24(v: u32) -> [u8; 3] {
 /// Validation errors from `TryFrom` and `Deserialize` on this crate's
 /// newtypes.  One enum across types so callers can match without
 /// importing per-type error names.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error, PartialEq)]
 pub enum InvalidValue {
     #[error("DMR ID must be non-zero")]
     DmrIdZero,
@@ -52,6 +58,24 @@ pub enum InvalidValue {
     ColorCodeTooLarge(u8),
     #[error("slot must be 1 or 2, got {0}")]
     SlotInvalid(u8),
+    #[error("frequency must be non-zero")]
+    FrequencyZero,
+    #[error("frequency must fit in {FREQ_DIGITS} digits (max {MAX_FREQ_HZ})")]
+    FrequencyTooLarge,
+    #[error("callsign must not be empty")]
+    CallsignEmpty,
+    #[error("callsign must be at most {MAX_CALLSIGN_LEN} chars, got {0}")]
+    CallsignTooLong(usize),
+    #[error("callsign must be ASCII alphanumeric only")]
+    CallsignNotAlphanumeric,
+    #[error(
+        "latitude must be a finite number of degrees in -{MAX_LATITUDE_DEGREES}..={MAX_LATITUDE_DEGREES}, got {0}"
+    )]
+    LatitudeOutOfRange(f64),
+    #[error(
+        "longitude must be a finite number of degrees in -{MAX_LONGITUDE_DEGREES}..={MAX_LONGITUDE_DEGREES}, got {0}"
+    )]
+    LongitudeOutOfRange(f64),
 }
 
 /// DMR Homebrew repeater identity (32-bit).
@@ -355,6 +379,135 @@ impl<'de> Deserialize<'de> for Slot {
 impl Serialize for Slot {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_u8(self.as_u8())
+    }
+}
+
+/// Repeater RX / TX frequency in Hz: non-zero and at most
+/// `FREQ_DIGITS` decimal digits, the RPTC field width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frequency(u32);
+
+impl Frequency {
+    pub fn hz(self) -> u32 {
+        self.0
+    }
+}
+
+impl TryFrom<u32> for Frequency {
+    type Error = InvalidValue;
+    fn try_from(v: u32) -> Result<Self, InvalidValue> {
+        if v == 0 {
+            Err(InvalidValue::FrequencyZero)
+        } else if v > MAX_FREQ_HZ {
+            Err(InvalidValue::FrequencyTooLarge)
+        } else {
+            Ok(Frequency(v))
+        }
+    }
+}
+
+impl fmt::Display for Frequency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Frequency {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::try_from(u32::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Amateur radio callsign: ASCII alphanumeric, 1 to
+/// `MAX_CALLSIGN_LEN` chars.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Callsign(String);
+
+impl Callsign {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Callsign {
+    type Error = InvalidValue;
+    fn try_from(s: String) -> Result<Self, InvalidValue> {
+        if s.is_empty() {
+            Err(InvalidValue::CallsignEmpty)
+        } else if s.len() > MAX_CALLSIGN_LEN {
+            Err(InvalidValue::CallsignTooLong(s.len()))
+        } else if !s.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            Err(InvalidValue::CallsignNotAlphanumeric)
+        } else {
+            Ok(Callsign(s))
+        }
+    }
+}
+
+impl fmt::Display for Callsign {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Callsign {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::try_from(String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// `v` if finite and within `-max..=max` degrees.
+fn checked_degrees(v: f64, max: f64) -> Option<f64> {
+    (v.is_finite() && v.abs() <= max).then_some(v)
+}
+
+/// Latitude in decimal degrees: finite, within -90..=90.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Latitude(f64);
+
+impl Latitude {
+    pub fn degrees(self) -> f64 {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for Latitude {
+    type Error = InvalidValue;
+    fn try_from(v: f64) -> Result<Self, InvalidValue> {
+        checked_degrees(v, MAX_LATITUDE_DEGREES)
+            .map(Latitude)
+            .ok_or(InvalidValue::LatitudeOutOfRange(v))
+    }
+}
+
+impl<'de> Deserialize<'de> for Latitude {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::try_from(f64::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Longitude in decimal degrees: finite, within -180..=180.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Longitude(f64);
+
+impl Longitude {
+    pub fn degrees(self) -> f64 {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for Longitude {
+    type Error = InvalidValue;
+    fn try_from(v: f64) -> Result<Self, InvalidValue> {
+        checked_degrees(v, MAX_LONGITUDE_DEGREES)
+            .map(Longitude)
+            .ok_or(InvalidValue::LongitudeOutOfRange(v))
+    }
+}
+
+impl<'de> Deserialize<'de> for Longitude {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::try_from(f64::deserialize(d)?).map_err(serde::de::Error::custom)
     }
 }
 

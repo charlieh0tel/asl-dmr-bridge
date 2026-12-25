@@ -12,6 +12,7 @@ dmr-events.workspace = true
 dsp.workspace = true
 getrandom.workspace = true
 pcm-utils.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true

@@ -14,8 +14,6 @@ use std::time::Duration;
 
 use secrecy::ExposeSecret;
 use secrecy::SecretString;
-use sha2::Digest;
-use sha2::Sha256;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -30,9 +28,14 @@ use crate::config::RuntimeConfig;
 use crate::network::NetworkProfile;
 use dmr_events::StatsEvent;
 use dmr_types::DmrId;
-use dmr_types::REPEATER_ID_WIRE_LEN;
 use dmr_wire::dmrd::Dmrd;
 use dmr_wire::dmrd::DmrdError;
+use dmr_wire::homebrew::MasterPacket;
+use dmr_wire::homebrew::classify;
+use dmr_wire::homebrew::rptcl;
+use dmr_wire::homebrew::rptk;
+use dmr_wire::homebrew::rptl;
+use dmr_wire::homebrew::rptping;
 use dmr_wire::voice::ControlEvent;
 use dmr_wire::voice::outbound::DmrdOutReceiver;
 
@@ -73,24 +76,6 @@ pub(crate) enum NetworkError {
     #[error("lost connection: {0} missed keepalives")]
     KeepaliveLost(u32),
 }
-
-/// Protocol tags.
-const TAG_RPTL: &[u8] = b"RPTL";
-const TAG_RPTK: &[u8] = b"RPTK";
-const TAG_RPTPING: &[u8] = b"RPTPING";
-const TAG_RPTCL: &[u8] = b"RPTCL";
-
-/// Response tags.
-const TAG_RPTACK: &[u8] = b"RPTACK";
-const TAG_MSTNAK: &[u8] = b"MSTNAK";
-const TAG_MSTPONG: &[u8] = b"MSTPONG";
-const TAG_MSTCL: &[u8] = b"MSTCL";
-const TAG_DMRD: &[u8] = b"DMRD";
-const TAG_RPTSBKN: &[u8] = b"RPTSBKN";
-
-const NONCE_LEN: usize = 4;
-const DIGEST_LEN: usize = 32;
-const RPTK_LEN: usize = TAG_RPTK.len() + REPEATER_ID_WIRE_LEN + DIGEST_LEN;
 
 const MAX_RECV: usize = 512;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -134,43 +119,6 @@ impl ReconnectBackoff {
 
     pub(crate) fn reset(&mut self) {
         self.current = BACKOFF_INITIAL;
-    }
-}
-
-/// Classified inbound packet in the keepalive loop.  Carves the
-/// side-effect-free "what is this packet?" decision out of the
-/// handler so it can be unit-tested with synthetic byte strings
-/// instead of a live socket.
-#[derive(Debug)]
-pub(crate) enum InboundEvent {
-    Pong,
-    Dmrd(Dmrd),
-    DmrdParseError(DmrdError),
-    MasterNak,
-    MasterDisconnect,
-    RptAck,
-    RptSbkn,
-    Unknown,
-}
-
-pub(crate) fn classify(data: &[u8]) -> InboundEvent {
-    if data.starts_with(TAG_MSTPONG) {
-        InboundEvent::Pong
-    } else if data.starts_with(TAG_DMRD) {
-        match Dmrd::parse(data) {
-            Ok(pkt) => InboundEvent::Dmrd(pkt),
-            Err(e) => InboundEvent::DmrdParseError(e),
-        }
-    } else if data.starts_with(TAG_MSTNAK) {
-        InboundEvent::MasterNak
-    } else if data.starts_with(TAG_MSTCL) {
-        InboundEvent::MasterDisconnect
-    } else if data.starts_with(TAG_RPTACK) {
-        InboundEvent::RptAck
-    } else if data.starts_with(TAG_RPTSBKN) {
-        InboundEvent::RptSbkn
-    } else {
-        InboundEvent::Unknown
     }
 }
 
@@ -225,30 +173,9 @@ impl KeepaliveTracker {
     }
 }
 
-/// Build a tag + repeater_id packet.
-fn build_tagged(tag: &[u8], dmr_id: DmrId) -> Vec<u8> {
-    let mut pkt = Vec::with_capacity(tag.len() + REPEATER_ID_WIRE_LEN);
-    pkt.extend_from_slice(tag);
-    pkt.extend_from_slice(&dmr_id.to_be_bytes());
-    pkt
-}
-
-fn build_rptk(dmr_id: DmrId, nonce: &[u8], password: &str) -> Vec<u8> {
-    let mut hasher = Sha256::new();
-    hasher.update(nonce);
-    hasher.update(password.as_bytes());
-    let digest = hasher.finalize();
-
-    let mut pkt = Vec::with_capacity(RPTK_LEN);
-    pkt.extend_from_slice(TAG_RPTK);
-    pkt.extend_from_slice(&dmr_id.to_be_bytes());
-    pkt.extend_from_slice(&digest);
-    pkt
-}
-
 /// Best-effort disconnect. Ignores errors.
 async fn send_rptcl(socket: &UdpSocket, dmr_id: DmrId) {
-    let _ = socket.send(&build_tagged(TAG_RPTCL, dmr_id)).await;
+    let _ = socket.send(&rptcl(dmr_id)).await;
     info!("sent RPTCL disconnect");
 }
 
@@ -553,16 +480,14 @@ fn expect_rptack(
     stage: &'static str,
     nak_stage: &'static str,
 ) -> Option<Result<(), NetworkError>> {
-    if data.starts_with(TAG_MSTNAK) {
-        return Some(Err(NetworkError::MasterNak { stage: nak_stage }));
-    }
-    if !data.starts_with(TAG_RPTACK) {
-        return Some(Err(NetworkError::UnexpectedResponse {
+    match classify(data) {
+        MasterPacket::MasterNak => Some(Err(NetworkError::MasterNak { stage: nak_stage })),
+        MasterPacket::RptAck(_) => Some(Ok(())),
+        _ => Some(Err(NetworkError::UnexpectedResponse {
             stage,
             preview: data[..data.len().min(10)].to_vec(),
-        }));
+        })),
     }
-    Some(Ok(()))
 }
 
 async fn authenticate_inner(
@@ -579,13 +504,11 @@ async fn authenticate_inner(
         socket,
         &mut buf,
         "RPTL",
-        &build_tagged(TAG_RPTL, dmr_id),
-        |data| {
-            if data.starts_with(TAG_MSTNAK) {
-                return Some(Err(NetworkError::MasterNak { stage: "login" }));
-            }
-            let nonce = data.strip_prefix(TAG_RPTACK)?.first_chunk::<NONCE_LEN>()?;
-            Some(Ok(*nonce))
+        &rptl(dmr_id),
+        |data| match classify(data) {
+            MasterPacket::MasterNak => Some(Err(NetworkError::MasterNak { stage: "login" })),
+            MasterPacket::RptAck(Some(nonce)) => Some(Ok(nonce)),
+            _ => None,
         },
     )
     .await?;
@@ -595,7 +518,7 @@ async fn authenticate_inner(
         socket,
         &mut buf,
         "RPTK",
-        &build_rptk(dmr_id, &nonce, password.expose_secret()),
+        &rptk(dmr_id, &nonce, password.expose_secret()),
         |data| expect_rptack(data, "RPTK", "auth (incorrect password)"),
     )
     .await?;
@@ -622,7 +545,7 @@ async fn keepalive_loop(
     cancel: CancellationToken,
 ) -> Result<(), NetworkError> {
     let mut buf = [0u8; MAX_RECV];
-    let ping = build_tagged(TAG_RPTPING, config.peer.dmr_id);
+    let ping = rptping(config.peer.dmr_id);
     let mut ticker = interval(config.network.keepalive_interval);
     // If the select loop stalls (e.g. a slow socket.send), the default
     // MissedTickBehavior::Burst would fire catch-up pings back-to-back
@@ -660,11 +583,11 @@ async fn keepalive_loop(
                 let len = result?;
                 let data = &buf[..len];
                 match classify(data) {
-                    InboundEvent::Pong => {
+                    MasterPacket::Pong => {
                         tracker.record_pong(Instant::now());
                         debug!("got MSTPONG");
                     }
-                    InboundEvent::Dmrd(pkt) => {
+                    MasterPacket::Dmrd(pkt) => {
                         debug!(
                             seq = pkt.seq,
                             src_id = pkt.src_id.as_u32(),
@@ -678,16 +601,16 @@ async fn keepalive_loop(
                             return Ok(());
                         }
                     }
-                    InboundEvent::DmrdParseError(e) => inbound.parse_error(&e),
-                    InboundEvent::MasterNak => {
+                    MasterPacket::DmrdParseError(e) => inbound.parse_error(&e),
+                    MasterPacket::MasterNak => {
                         return Err(NetworkError::MasterNak { stage: "keepalive" });
                     }
-                    InboundEvent::MasterDisconnect => {
+                    MasterPacket::MasterDisconnect => {
                         return Err(NetworkError::MasterDisconnect);
                     }
-                    InboundEvent::RptAck => debug!("got RPTACK"),
-                    InboundEvent::RptSbkn => debug!("got RPTSBKN (beacon request)"),
-                    InboundEvent::Unknown => {
+                    MasterPacket::RptAck(_) => debug!("got RPTACK"),
+                    MasterPacket::RptSbkn => debug!("got RPTSBKN (beacon request)"),
+                    MasterPacket::Unknown => {
                         warn!(
                             "unknown packet ({len} bytes): {:?}",
                             String::from_utf8_lossy(&data[..data.len().min(8)])
@@ -768,89 +691,15 @@ async fn drain_outbound(socket: &UdpSocket, dmrd_out_rx: &mut DmrdOutReceiver, b
 mod tests {
     use super::*;
     use dmr_wire::dmrd::PACKET_SIZE as DMRD_PACKET_SIZE;
+    use dmr_wire::homebrew::TAG_RPTACK;
+    use dmr_wire::homebrew::TAG_RPTK;
+    use dmr_wire::homebrew::TAG_RPTL;
     use dmr_wire::voice::outbound;
 
     use crate::network::brandmeister::Brandmeister;
 
-    const TEST_ID_BYTES: [u8; 4] = [0x00, 0x12, 0xD6, 0x87];
-
     fn test_dmr_id() -> DmrId {
         DmrId::try_from(1234567).unwrap()
-    }
-
-    #[test]
-    fn rptl_format() {
-        let pkt = build_tagged(TAG_RPTL, test_dmr_id());
-        assert_eq!(&pkt[..TAG_RPTL.len()], TAG_RPTL);
-        assert_eq!(&pkt[TAG_RPTL.len()..], &TEST_ID_BYTES);
-    }
-
-    #[test]
-    fn rptk_format() {
-        let nonce = [0x01, 0x02, 0x03, 0x04];
-        let pkt = build_rptk(test_dmr_id(), &nonce, "secret");
-        assert_eq!(pkt.len(), RPTK_LEN);
-        assert_eq!(&pkt[..TAG_RPTK.len()], TAG_RPTK);
-
-        let mut hasher = Sha256::new();
-        hasher.update(nonce);
-        hasher.update(b"secret");
-        let expected = hasher.finalize();
-        assert_eq!(&pkt[TAG_RPTK.len() + REPEATER_ID_WIRE_LEN..], &expected[..]);
-    }
-
-    #[test]
-    fn rptping_format() {
-        let pkt = build_tagged(TAG_RPTPING, test_dmr_id());
-        assert_eq!(&pkt[..TAG_RPTPING.len()], TAG_RPTPING);
-        assert_eq!(&pkt[TAG_RPTPING.len()..], &TEST_ID_BYTES);
-    }
-
-    #[test]
-    fn rptcl_format() {
-        let pkt = build_tagged(TAG_RPTCL, test_dmr_id());
-        assert_eq!(&pkt[..TAG_RPTCL.len()], TAG_RPTCL);
-        assert_eq!(&pkt[TAG_RPTCL.len()..], &TEST_ID_BYTES);
-    }
-
-    // --- classify ---
-
-    #[test]
-    fn classify_pong() {
-        assert!(matches!(classify(b"MSTPONG"), InboundEvent::Pong));
-        assert!(matches!(
-            classify(b"MSTPONG\x00\x12\xD6\x87"),
-            InboundEvent::Pong
-        ));
-    }
-
-    #[test]
-    fn classify_mstnak() {
-        assert!(matches!(classify(b"MSTNAK"), InboundEvent::MasterNak));
-    }
-
-    #[test]
-    fn classify_mstcl() {
-        assert!(matches!(classify(b"MSTCL"), InboundEvent::MasterDisconnect));
-    }
-
-    #[test]
-    fn classify_rptack() {
-        assert!(matches!(
-            classify(b"RPTACK\x01\x02\x03\x04"),
-            InboundEvent::RptAck
-        ));
-    }
-
-    #[test]
-    fn classify_rptsbkn() {
-        assert!(matches!(classify(b"RPTSBKN"), InboundEvent::RptSbkn));
-    }
-
-    #[test]
-    fn classify_unknown() {
-        assert!(matches!(classify(b""), InboundEvent::Unknown));
-        assert!(matches!(classify(b"GARBAGE"), InboundEvent::Unknown));
     }
 
     /// Minimal 53-byte DMRD: 4-byte tag + 49-byte payload.
@@ -865,20 +714,6 @@ mod tests {
         pkt.extend_from_slice(&[0, 0, 0, 0]); // stream_id
         pkt.extend_from_slice(&[0u8; 33]); // dmr_data
         pkt
-    }
-
-    #[test]
-    fn classify_dmrd_valid() {
-        assert!(matches!(classify(&minimal_dmrd()), InboundEvent::Dmrd(_)));
-    }
-
-    #[test]
-    fn classify_dmrd_too_short_is_parse_error() {
-        // Correct tag but truncated body -> DmrdError::TooShort.
-        assert!(matches!(
-            classify(b"DMRD\x00\x01\x02"),
-            InboundEvent::DmrdParseError(_)
-        ));
     }
 
     // --- KeepaliveTracker ---
@@ -1027,7 +862,7 @@ mod tests {
         let (dmrd_tx, _dmrd_rx) = mpsc::channel(1);
         let (stats_tx, mut stats_rx) = mpsc::channel(8);
         let mut inbound = InboundDmrd::new(dmrd_tx, Some(stats_tx));
-        let InboundEvent::DmrdParseError(e) = classify(b"DMRD\x00\x01\x02") else {
+        let MasterPacket::DmrdParseError(e) = classify(b"DMRD\x00\x01\x02") else {
             panic!("expected a parse error");
         };
         for _ in 0..3 {
@@ -1290,10 +1125,7 @@ mod tests {
 
         assert_eq!(recv_packet(&master).await, voice_pkt);
         assert_eq!(recv_packet(&master).await, term_pkt);
-        assert_eq!(
-            recv_packet(&master).await,
-            build_tagged(TAG_RPTCL, test_dmr_id())
-        );
+        assert_eq!(recv_packet(&master).await, rptcl(test_dmr_id()));
     }
 
     #[tokio::test]
@@ -1315,9 +1147,6 @@ mod tests {
         .expect("drain must honor its budget");
 
         assert_eq!(recv_packet(&master).await, term_pkt);
-        assert_eq!(
-            recv_packet(&master).await,
-            build_tagged(TAG_RPTCL, test_dmr_id())
-        );
+        assert_eq!(recv_packet(&master).await, rptcl(test_dmr_id()));
     }
 }
