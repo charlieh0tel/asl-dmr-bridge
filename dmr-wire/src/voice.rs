@@ -18,13 +18,13 @@ use dmr_events::CallsignLookup;
 use dmr_events::MetaEvent;
 use dmr_events::StatsEvent;
 use dmr_types::ColorCode;
+use dmr_types::Destination;
 use dmr_types::DmrId;
 use dmr_types::PCM_SAMPLES;
 use dmr_types::PcmFrame;
 use dmr_types::Slot;
 use dmr_types::StreamId;
 use dmr_types::SubscriberId;
-use dmr_types::Talkgroup;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -33,7 +33,6 @@ use tracing::warn;
 use super::audio::AudioFrame;
 use super::audio::VOICE_SAMPLES;
 use super::bptc::decode_voice_lc_burst;
-use super::dmrd::CallType;
 use super::dmrd::DMR_DATA_SIZE;
 use super::dmrd::Dmrd;
 use super::dmrd::FrameType;
@@ -72,7 +71,7 @@ pub enum ControlEvent {
 
 // --- Pure helpers ---
 //
-// DMR-module types (`dmrd::Slot`, `dmrd::CallType`, `Direction`)
+// DMR-module types (`Slot`, `Destination`, `Direction`)
 // mirror ETSI TS 102 361 wire shapes and are the only config types
 // this module exposes.  The binary's `crate::config::GatewayMode`,
 // `crate::types::TimeSlot`, and `crate::config::CallType` are
@@ -112,28 +111,20 @@ fn check_voice_lc(pkt: &Dmrd) {
             );
         }
     }
-    if lc.src_id != pkt.src_id.as_u32() || lc.dst_id != pkt.dst_id {
+    if lc.src_id != pkt.src_id.as_u32() || lc.destination != Some(pkt.destination) {
         warn!(
             stream_id = %pkt.stream_id,
             lc_src = lc.src_id,
-            lc_dst = lc.dst_id,
+            lc_dst = ?lc.destination,
             hdr_src = pkt.src_id.as_u32(),
-            hdr_dst = pkt.dst_id,
+            hdr_dst = ?pkt.destination,
             "LC vs DMRD header mismatch"
         );
     }
 }
 
 fn matches_config(pkt: &Dmrd, config: &VoiceConfig) -> bool {
-    // For group calls, inbound dst_id is the talkgroup we're listening
-    // on.  For private calls, inbound dst_id is our own subscriber ID
-    // (the target the remote peer addressed) -- matching against
-    // config.talkgroup (the TX target) would drop every private reply.
-    let dst_match = match config.call_type {
-        CallType::Group => pkt.dst_id == config.talkgroup.as_u32(),
-        CallType::Unit => pkt.dst_id == config.src_id.as_u32(),
-    };
-    dst_match && pkt.slot == config.slot && pkt.call_type == config.call_type
+    pkt.slot == config.slot && pkt.destination == config.rx_destination()
 }
 
 /// Generate a fresh 32-bit stream ID for an outgoing voice call.
@@ -177,10 +168,9 @@ fn build_dmrd(
     Dmrd {
         seq,
         src_id: config.src_id,
-        dst_id: config.talkgroup.as_u32(),
+        destination: config.destination,
         repeater_id: config.repeater_id,
         slot: config.slot,
-        call_type: config.call_type,
         frame_type,
         dtype_vseq,
         stream_id,
@@ -212,8 +202,9 @@ pub enum Direction {
 pub struct VoiceConfig {
     pub gateway: Direction,
     pub slot: Slot,
-    pub talkgroup: Talkgroup,
-    pub call_type: CallType,
+    /// TX call target: the talkgroup (group call) or the addressee
+    /// (private call).
+    pub destination: Destination,
     pub hang_time: Duration,
     pub stream_timeout: Duration,
     pub tx_timeout: Duration,
@@ -249,6 +240,18 @@ pub struct VoiceConfig {
     /// superframe.  Empty / non-ASCII / over-31 disables TA
     /// emission and the voice LC is sent every superframe.
     pub callsign: String,
+}
+
+impl VoiceConfig {
+    /// Destination of the inbound calls we accept.  A group call is
+    /// heard on the talkgroup we transmit to; a private reply is
+    /// addressed to our own subscriber ID, not to the TX target.
+    fn rx_destination(&self) -> Destination {
+        match self.destination {
+            Destination::Group(_) => self.destination,
+            Destination::Unit(_) => Destination::Unit(self.src_id),
+        }
+    }
 }
 
 /// Per-call diagnostic capture knobs for `PttMachine`.  Pure

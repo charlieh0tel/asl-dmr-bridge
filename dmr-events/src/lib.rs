@@ -7,23 +7,30 @@
 use std::sync::Arc;
 
 use dmr_types::ColorCode;
+use dmr_types::Destination;
 use dmr_types::Slot;
 use dmr_types::SubscriberId;
-use dmr_types::Talkgroup;
 use serde::Serialize;
+use serde::Serializer;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CallMetadata {
     /// On-air subscriber ID of the talker (DMRD `src_id`).
     pub dmr_id: SubscriberId,
     /// Talkgroup the call is on (group call) or addressee (private).
-    pub tg: Talkgroup,
+    /// Serialized as the bare ID under `tg`.
+    #[serde(rename = "tg", serialize_with = "serialize_destination_id")]
+    pub destination: Destination,
     pub slot: Slot,
     pub cc: ColorCode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+}
+
+fn serialize_destination_id<S: Serializer>(d: &Destination, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_u32(d.as_u32())
 }
 
 /// Optional resolver from on-air DMR ID to (callsign, first-name).
@@ -113,7 +120,7 @@ pub enum StatsEvent {
     CallStart {
         dir: CallDirection,
         src_id: SubscriberId,
-        dst_id: u32,
+        destination: Destination,
         slot: Slot,
     },
     VoiceFrame {
@@ -136,6 +143,8 @@ pub enum StatsEvent {
 
 #[cfg(test)]
 mod tests {
+    use dmr_types::Talkgroup;
+
     use super::*;
 
     #[test]
@@ -146,7 +155,7 @@ mod tests {
         // break dialplan parsers silently.
         let m = CallMetadata {
             dmr_id: SubscriberId::try_from(1234567).unwrap(),
-            tg: Talkgroup::try_from(91).unwrap(),
+            destination: Destination::Group(Talkgroup::try_from(91).unwrap()),
             slot: Slot::One,
             cc: ColorCode::try_from(1).unwrap(),
             call: None,
@@ -162,7 +171,7 @@ mod tests {
         // bare DMR fields, in order.
         let m = CallMetadata {
             dmr_id: SubscriberId::try_from(1234567).unwrap(),
-            tg: Talkgroup::try_from(91).unwrap(),
+            destination: Destination::Group(Talkgroup::try_from(91).unwrap()),
             slot: Slot::One,
             cc: ColorCode::try_from(1).unwrap(),
             call: Some("N0CALL".into()),

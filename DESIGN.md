@@ -319,6 +319,12 @@ stream_id      [4]   unique per transmission
 dmr_data      [33]   assembled DMR voice frame (see DMR Frame Assembly)
 ```
 
+`dmr_wire::dmrd::Dmrd` holds `dst_id` and the call-type flag together
+as `dmr_types::Destination` (`Group(Talkgroup)` or
+`Unit(SubscriberId)`), and the voice LC builders take the same type.
+Parsing validates every ID (a zero or out-of-range `dst_id` is a parse
+error), so serializing cannot fail.
+
 #### Keepalive
 
 Send `RPTPING + repeater_id` every 5 seconds. Expect `MSTPONG`. Track last pong

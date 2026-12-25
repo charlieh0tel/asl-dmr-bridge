@@ -236,7 +236,7 @@ pub(crate) async fn tx_task(
                         // clear over RF -- anyone within range heard it.
                         info!(
                             dmr_id = %meta.dmr_id,
-                            tg = %meta.tg,
+                            tg = %meta.destination,
                             call = meta.call.as_deref().unwrap_or(""),
                             name = meta.name.as_deref().unwrap_or(""),
                             "metadata Call"
@@ -921,10 +921,11 @@ mod tests {
         dmr_wire::dmrd::Dmrd {
             seq: 0,
             src_id: dmr_types::SubscriberId::try_from(1).unwrap(),
-            dst_id: talkgroup,
+            destination: dmr_types::Destination::Group(
+                dmr_types::Talkgroup::try_from(talkgroup).unwrap(),
+            ),
             repeater_id: dmr_types::DmrId::try_from(1).unwrap(),
             slot: dmr_types::Slot::One,
-            call_type: dmr_wire::dmrd::CallType::Group,
             frame_type,
             dtype_vseq,
             stream_id: StreamId::from(0x5150),
@@ -953,8 +954,9 @@ mod tests {
         let voice_config = dmr_wire::voice::VoiceConfig {
             gateway: dmr_wire::voice::Direction::Both,
             slot: dmr_types::Slot::One,
-            talkgroup: dmr_types::Talkgroup::try_from(TALKGROUP).unwrap(),
-            call_type: dmr_wire::dmrd::CallType::Group,
+            destination: dmr_types::Destination::Group(
+                dmr_types::Talkgroup::try_from(TALKGROUP).unwrap(),
+            ),
             hang_time: Duration::from_millis(500),
             stream_timeout: Duration::from_secs(10),
             tx_timeout: Duration::from_secs(180),

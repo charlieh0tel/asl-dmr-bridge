@@ -83,7 +83,7 @@ impl Stats {
 struct CallAccumulator {
     started_at: Instant,
     src_id: dmr_types::SubscriberId,
-    dst_id: u32,
+    destination: dmr_types::Destination,
     slot: Slot,
     frames: u64,
     drops: u64,
@@ -94,11 +94,15 @@ struct CallAccumulator {
 }
 
 impl CallAccumulator {
-    fn new(src_id: dmr_types::SubscriberId, dst_id: u32, slot: Slot) -> Self {
+    fn new(
+        src_id: dmr_types::SubscriberId,
+        destination: dmr_types::Destination,
+        slot: Slot,
+    ) -> Self {
         Self {
             started_at: Instant::now(),
             src_id,
-            dst_id,
+            destination,
             slot,
             frames: 0,
             drops: 0,
@@ -140,7 +144,7 @@ pub(crate) async fn consume_events(
             StatsEvent::CallStart {
                 dir,
                 src_id,
-                dst_id,
+                destination,
                 slot,
             } => {
                 let slot_ref = match dir {
@@ -154,7 +158,7 @@ pub(crate) async fn consume_events(
                 if let Some(prev) = slot_ref.take() {
                     fold_into_stats(&stats, dir, &prev);
                 }
-                *slot_ref = Some(CallAccumulator::new(src_id, dst_id, slot));
+                *slot_ref = Some(CallAccumulator::new(src_id, destination, slot));
             }
             StatsEvent::VoiceFrame { dir, transcode } => {
                 let acc = match dir {
@@ -222,7 +226,7 @@ fn log_call(
         target: "bridge::stats::call",
         dir = dir.as_str(),
         src = acc.src_id.as_u32(),
-        dst = acc.dst_id,
+        dst = acc.destination.as_u32(),
         slot = ?acc.slot,
         dur_ms = dur.as_millis() as u64,
         frames = acc.frames,

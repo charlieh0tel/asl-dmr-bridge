@@ -14,6 +14,7 @@ use dmr_events::TerminationReason;
 use dmr_types::AMBE_FRAME_SIZE;
 use dmr_types::AmbeFrame;
 use dmr_types::ColorCode;
+use dmr_types::Destination;
 use dmr_types::DmrId;
 use dmr_types::PCM_SAMPLES;
 use dmr_types::PcmFrame;
@@ -134,12 +135,15 @@ fn assert_tx_stream_order(out: &[Outbound]) {
     assert_eq!(term.stream_id, hdr.stream_id);
 }
 
+fn tg91() -> Destination {
+    Destination::Group(Talkgroup::try_from(91).unwrap())
+}
+
 fn test_voice_config() -> VoiceConfig {
     VoiceConfig {
         gateway: Direction::Both,
         slot: Slot::One,
-        talkgroup: Talkgroup::try_from(91).unwrap(),
-        call_type: CallType::Group,
+        destination: tg91(),
         hang_time: Duration::from_millis(500),
         stream_timeout: Duration::from_secs(10),
         tx_timeout: Duration::from_secs(180),
@@ -194,10 +198,9 @@ fn voice_dmrd(stream_id: u32) -> Dmrd {
     Dmrd {
         seq: 0,
         src_id: dmr_types::SubscriberId::try_from(12345).unwrap(),
-        dst_id: 91,
+        destination: tg91(),
         repeater_id: dmr_types::DmrId::try_from(12345).unwrap(),
         slot: Slot::One,
-        call_type: CallType::Group,
         frame_type: FrameType::Voice,
         dtype_vseq: 0,
         stream_id: StreamId::from(stream_id),
@@ -209,10 +212,9 @@ fn header_dmrd(stream_id: u32) -> Dmrd {
     Dmrd {
         seq: 0,
         src_id: dmr_types::SubscriberId::try_from(12345).unwrap(),
-        dst_id: 91,
+        destination: tg91(),
         repeater_id: dmr_types::DmrId::try_from(12345).unwrap(),
         slot: Slot::One,
-        call_type: CallType::Group,
         frame_type: FrameType::DataSync,
         dtype_vseq: DATA_TYPE_VOICE_HEADER,
         stream_id: StreamId::from(stream_id),
@@ -224,10 +226,9 @@ fn terminator_dmrd(stream_id: u32) -> Dmrd {
     Dmrd {
         seq: 0,
         src_id: dmr_types::SubscriberId::try_from(12345).unwrap(),
-        dst_id: 91,
+        destination: tg91(),
         repeater_id: dmr_types::DmrId::try_from(12345).unwrap(),
         slot: Slot::One,
-        call_type: CallType::Group,
         frame_type: FrameType::DataSync,
         dtype_vseq: DATA_TYPE_VOICE_TERMINATOR,
         stream_id: StreamId::from(stream_id),
@@ -265,26 +266,24 @@ fn unkey_audio() -> AudioFrame {
 // remote peer addressed us.  A naive dst_id == talkgroup check
 // (where talkgroup means "TX target") drops every private reply.
 
+fn unit(id: u32) -> Destination {
+    Destination::Unit(SubscriberId::try_from(id).unwrap())
+}
+
 #[test]
 fn matches_config_group_dst_eq_talkgroup() {
-    let mut cfg = test_voice_config();
-    cfg.call_type = CallType::Group;
-    cfg.talkgroup = Talkgroup::try_from(91).unwrap();
-    let mut pkt = voice_dmrd(1);
-    pkt.call_type = CallType::Group;
-    pkt.dst_id = 91;
+    let cfg = test_voice_config();
+    let pkt = voice_dmrd(1);
     assert!(matches_config(&pkt, &cfg));
 }
 
 #[test]
 fn matches_config_private_dst_eq_our_src_id() {
     let mut cfg = test_voice_config();
-    cfg.call_type = CallType::Unit;
-    cfg.talkgroup = Talkgroup::try_from(9990).unwrap();
+    cfg.destination = unit(9990);
     cfg.src_id = SubscriberId::try_from(1234567).unwrap();
     let mut pkt = voice_dmrd(1);
-    pkt.call_type = CallType::Unit;
-    pkt.dst_id = 1234567;
+    pkt.destination = unit(1234567);
     pkt.src_id = SubscriberId::try_from(9990).unwrap();
     assert!(matches_config(&pkt, &cfg));
 }
@@ -292,23 +291,18 @@ fn matches_config_private_dst_eq_our_src_id() {
 #[test]
 fn matches_config_private_dst_eq_talkgroup_rejects() {
     let mut cfg = test_voice_config();
-    cfg.call_type = CallType::Unit;
-    cfg.talkgroup = Talkgroup::try_from(9990).unwrap();
+    cfg.destination = unit(9990);
     cfg.src_id = SubscriberId::try_from(1234567).unwrap();
     let mut pkt = voice_dmrd(1);
-    pkt.call_type = CallType::Unit;
-    pkt.dst_id = 9990;
+    pkt.destination = unit(9990);
     assert!(!matches_config(&pkt, &cfg));
 }
 
 #[test]
 fn matches_config_call_type_mismatch_rejects() {
-    let mut cfg = test_voice_config();
-    cfg.call_type = CallType::Group;
-    cfg.talkgroup = Talkgroup::try_from(91).unwrap();
+    let cfg = test_voice_config();
     let mut pkt = voice_dmrd(1);
-    pkt.call_type = CallType::Unit;
-    pkt.dst_id = 91;
+    pkt.destination = unit(91);
     assert!(!matches_config(&pkt, &cfg));
 }
 
@@ -480,7 +474,7 @@ async fn rx_header_emits_call_metadata() {
     // src_id 12345, dst_id 91 from header_dmrd; slot 1, cc 1 from
     // test_voice_config.
     assert_eq!(meta.dmr_id.as_u32(), 12345);
-    assert_eq!(meta.tg.as_u32(), 91);
+    assert_eq!(meta.destination, tg91());
     assert_eq!(meta.slot, Slot::One);
     assert_eq!(meta.cc.value(), 1);
 }

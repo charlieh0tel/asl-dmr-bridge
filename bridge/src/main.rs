@@ -418,11 +418,7 @@ async fn async_main() -> anyhow::Result<()> {
             config::GatewayMode::FmToDmr => dmr_wire::voice::Direction::FmToDmr,
         },
         slot: config.dmr.slot,
-        talkgroup: config.dmr.talkgroup,
-        call_type: match config.dmr.call_type {
-            config::CallType::Group => dmr_wire::dmrd::CallType::Group,
-            config::CallType::Private => dmr_wire::dmrd::CallType::Unit,
-        },
+        destination: config.dmr.destination(),
         hang_time: config.dmr.hang_time,
         stream_timeout: config.dmr.stream_timeout,
         tx_timeout: config.dmr.tx_timeout,

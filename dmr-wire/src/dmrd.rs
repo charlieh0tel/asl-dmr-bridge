@@ -15,6 +15,8 @@
 //! The `dmr_data` payload is a Layer 2 burst; disassembly into AMBE
 //! codewords and embedded signaling happens in sibling modules.
 
+use dmr_types::CallType;
+use dmr_types::Destination;
 use dmr_types::DmrId;
 use dmr_types::InvalidValue;
 use dmr_types::Slot;
@@ -32,13 +34,6 @@ const FLAG_CALL_TYPE: u8 = 0x40;
 const FLAG_FRAME_TYPE_MASK: u8 = 0x30;
 const FLAG_FRAME_TYPE_SHIFT: u32 = 4;
 const FLAG_DTYPE_VSEQ_MASK: u8 = 0x0F;
-
-/// Group vs unit (private) call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CallType {
-    Group,
-    Unit,
-}
 
 /// High-level DMRD frame class (bits 5:4 of flags).  The wire reserves
 /// four 2-bit values; the fourth (reserved) is rejected as
@@ -64,6 +59,8 @@ pub enum DmrdError {
     ReservedFrameType,
     #[error("invalid src_id: {0}")]
     InvalidSrcId(#[source] InvalidValue),
+    #[error("invalid dst_id: {0}")]
+    InvalidDstId(#[source] InvalidValue),
     #[error("invalid repeater_id: {0}")]
     InvalidRepeaterId(#[source] InvalidValue),
 }
@@ -72,20 +69,17 @@ pub enum DmrdError {
 /// when `frame_type == Voice`, or a DMR data-type code when
 /// `frame_type == DataSync`.
 ///
-/// `src_id` and `repeater_id` are validated at parse time to range +
-/// non-zero (see `dmr_types`).  `dst_id` is left as `u32` because its
-/// semantic varies with `call_type` (talkgroup for group calls, target
-/// subscriber for unit calls); callers convert via `Talkgroup::try_from`
-/// or `SubscriberId::try_from` per-context.  `stream_id` is opaque
+/// `src_id`, `destination` (wire `dst_id` + call-type flag) and
+/// `repeater_id` are validated at parse time to range + non-zero (see
+/// `dmr_types`), so `serialize` cannot fail.  `stream_id` is opaque
 /// per-call random.
 #[derive(Debug, Clone)]
 pub struct Dmrd {
     pub seq: u8,
     pub src_id: SubscriberId,
-    pub dst_id: u32,
+    pub destination: Destination,
     pub repeater_id: DmrId,
     pub slot: Slot,
-    pub call_type: CallType,
     pub frame_type: FrameType,
     pub dtype_vseq: u8,
     pub stream_id: StreamId,
@@ -94,24 +88,19 @@ pub struct Dmrd {
 
 impl Dmrd {
     /// Serialize to a 53-byte DMRD packet.
-    ///
-    /// Panics if `dst_id` exceeds 2^24.  `src_id` is a `SubscriberId`
-    /// (already 24-bit-validated); `dst_id` stays a wire `u32` whose
-    /// semantic depends on `call_type`, so it carries the bounds
-    /// check itself via `id_to_24_be`.
     pub fn serialize(&self) -> [u8; PACKET_SIZE] {
         let mut buf = [0u8; PACKET_SIZE];
         buf[0..4].copy_from_slice(MAGIC);
         buf[4] = self.seq;
         buf[5..8].copy_from_slice(&self.src_id.to_be_bytes_3());
-        buf[8..11].copy_from_slice(&super::id_to_24_be(self.dst_id));
+        buf[8..11].copy_from_slice(&self.destination.to_be_bytes_3());
         buf[11..15].copy_from_slice(&self.repeater_id.to_be_bytes());
 
         let mut flags: u8 = 0;
         if matches!(self.slot, Slot::Two) {
             flags |= FLAG_SLOT;
         }
-        if matches!(self.call_type, CallType::Unit) {
+        if self.destination.call_type() == CallType::Unit {
             flags |= FLAG_CALL_TYPE;
         }
         flags |= match self.frame_type {
@@ -143,7 +132,6 @@ impl Dmrd {
         let seq = buf[4];
         let src_id = SubscriberId::try_from(u32::from_be_bytes([0, buf[5], buf[6], buf[7]]))
             .map_err(DmrdError::InvalidSrcId)?;
-        let dst_id = u32::from_be_bytes([0, buf[8], buf[9], buf[10]]);
         let repeater_id = DmrId::try_from(u32::from_be_bytes(
             buf[11..15]
                 .try_into()
@@ -167,6 +155,9 @@ impl Dmrd {
         } else {
             CallType::Group
         };
+        let destination =
+            Destination::new(call_type, u32::from_be_bytes([0, buf[8], buf[9], buf[10]]))
+                .map_err(DmrdError::InvalidDstId)?;
         let frame_type = match (flags & FLAG_FRAME_TYPE_MASK) >> FLAG_FRAME_TYPE_SHIFT {
             0 => FrameType::Voice,
             1 => FrameType::VoiceSync,
@@ -181,10 +172,9 @@ impl Dmrd {
         Ok(Dmrd {
             seq,
             src_id,
-            dst_id,
+            destination,
             repeater_id,
             slot,
-            call_type,
             frame_type,
             dtype_vseq,
             stream_id,
@@ -195,6 +185,8 @@ impl Dmrd {
 
 #[cfg(test)]
 mod tests {
+    use dmr_types::Talkgroup;
+
     use super::*;
 
     fn sample_packet(flags: u8) -> Vec<u8> {
@@ -217,10 +209,12 @@ mod tests {
         let d = Dmrd::parse(&buf).unwrap();
         assert_eq!(d.seq, 0x2A);
         assert_eq!(d.src_id.as_u32(), 0x0001_2345);
-        assert_eq!(d.dst_id, 9);
+        assert_eq!(
+            d.destination,
+            Destination::Group(Talkgroup::try_from(9).unwrap())
+        );
         assert_eq!(d.repeater_id.as_u32(), 1234567);
         assert_eq!(d.slot, Slot::One);
-        assert_eq!(d.call_type, CallType::Group);
         assert_eq!(d.frame_type, FrameType::Voice);
         assert_eq!(d.dtype_vseq, 3);
         assert_eq!(d.stream_id, StreamId::from(0xDEAD_BEEF));
@@ -233,7 +227,7 @@ mod tests {
         let buf = sample_packet(0b1110_0001);
         let d = Dmrd::parse(&buf).unwrap();
         assert_eq!(d.slot, Slot::Two);
-        assert_eq!(d.call_type, CallType::Unit);
+        assert_eq!(d.destination.call_type(), CallType::Unit);
         assert_eq!(d.frame_type, FrameType::DataSync);
         assert_eq!(d.dtype_vseq, 1);
     }
@@ -285,10 +279,9 @@ mod tests {
         let orig = Dmrd {
             seq: 0x2A,
             src_id: SubscriberId::try_from(0x0001_2345).unwrap(),
-            dst_id: 9,
+            destination: Destination::Unit(SubscriberId::try_from(9).unwrap()),
             repeater_id: DmrId::try_from(1234567).unwrap(),
             slot: Slot::Two,
-            call_type: CallType::Unit,
             frame_type: FrameType::DataSync,
             dtype_vseq: 5,
             stream_id: StreamId::from(0xDEAD_BEEF),
@@ -301,10 +294,9 @@ mod tests {
         let parsed = Dmrd::parse(&buf).unwrap();
         assert_eq!(parsed.seq, orig.seq);
         assert_eq!(parsed.src_id, orig.src_id);
-        assert_eq!(parsed.dst_id, orig.dst_id);
+        assert_eq!(parsed.destination, orig.destination);
         assert_eq!(parsed.repeater_id, orig.repeater_id);
         assert_eq!(parsed.slot, orig.slot);
-        assert_eq!(parsed.call_type, orig.call_type);
         assert_eq!(parsed.frame_type, orig.frame_type);
         assert_eq!(parsed.dtype_vseq, orig.dtype_vseq);
         assert_eq!(parsed.stream_id, orig.stream_id);
@@ -321,24 +313,10 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "exceeds 24-bit max")]
-    fn serialize_panics_on_dst_id_over_24_bit() {
-        // dst_id is the only id field still typed as u32 (its semantic
-        // varies with call_type).  Must panic rather than silently
-        // truncate onto an impostor address.
-        let d = Dmrd {
-            seq: 0,
-            src_id: SubscriberId::try_from(91).unwrap(),
-            dst_id: 100_000_001,
-            repeater_id: DmrId::try_from(100_000_001).unwrap(),
-            slot: Slot::One,
-            call_type: CallType::Group,
-            frame_type: FrameType::Voice,
-            dtype_vseq: 0,
-            stream_id: StreamId::from(0),
-            dmr_data: [0; DMR_DATA_SIZE],
-        };
-        let _ = d.serialize();
+    fn parse_rejects_zero_dst_id() {
+        let mut buf = sample_packet(0);
+        buf[8..11].copy_from_slice(&[0, 0, 0]);
+        assert!(matches!(Dmrd::parse(&buf), Err(DmrdError::InvalidDstId(_))));
     }
 
     #[test]
