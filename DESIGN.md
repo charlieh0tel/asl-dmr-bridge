@@ -1,8 +1,9 @@
 # asl-dmr-bridge -- ASL3 to DMR Bridge
 
 Bridge an FM repeater (via AllStarLink / ASL3) to a DMR network by acting as a
-Homebrew-variant DMR peer. Initial target is Brandmeister; the network profile
-is abstracted so other networks (DMR+, TGIF) can be added later.
+Homebrew-variant DMR peer. Initial target is Brandmeister; `[network] profile`
+is an enum matched in `bridge/src/network.rs`, so other networks (DMR+, TGIF)
+can be added later.
 
 ---
 
@@ -51,6 +52,31 @@ cancel token, the siblings shut down through their cancel-aware
 paths, and `join_branches` reports the first error in branch order
 (a panic is re-raised after all branches finish).  The codec runs on
 its own OS thread (see "Vocoder runs on its own thread" below).
+
+### Crate Layout
+
+Library crates are layered so the wire codecs stay pure and sync; the
+async runtime sits on top of them.
+
+```
+dmr-types       IDs, Slot, ColorCode, Destination, repeater fields
+                (Frequency, Callsign, Latitude, Longitude)
+dmr-wire        DMRD, Homebrew framing (homebrew), BPTC / FEC / burst
+                assembly.  Pure sync: dmr-types, sha2, thiserror only
+dmr-events      call metadata, stats events, callsign lookup type
+ambe            vocoder backends (neural, dynarmic, ThumbDV, AMBEserver)
+dsp, pcm-utils  audio chain, WAV / PCM helpers
+dmr-gateway     voice runtime: voice_task, PttMachine, codec thread,
+                outbound DMRD queue, AudioFrame (tokio; uses all above)
+usrp-wire       USRP packet codec
+dmr-subscriber  subscriber DB
+brandmeister-api  Halligan REST client
+bridge          the asl-dmr-bridge binary: config, Homebrew session
+                (homebrew_client), USRP transport, wiring
+```
+
+Other binaries: `ambe-tool`, `ambeserver`, `usrp-tool`, `bmcli`;
+`dv3000-wire` is the DV3000 packet codec used by `ambe` and `ambeserver`.
 
 ---
 
@@ -115,7 +141,7 @@ Voice payload: 160 x i16 = 320 bytes (20 ms at 8 kHz slin16).
 
 Unkey (PTT release): header-only packet with keyup=0, no audio payload.
 
-Between the USRP tasks and `voice_task`, `dmr_wire::audio::AudioFrame`
+Between the USRP tasks and `voice_task`, `dmr_gateway::audio::AudioFrame`
 is either `Voice` (one 20 ms PCM frame) or `Unkey`.  `rx_task` drops a
 header-only keyup: it carries no audio, and the first voice frame keys
 the call.
@@ -240,8 +266,12 @@ codec's own gain (DV3000 GAIN) is pinned at 0 dB at startup, so
 
 ### Homebrew-Variant DMR Protocol (BM)
 
-See `bridge/src/homebrew_client.rs`. Implements the client side of the Homebrew-variant
-protocol used by DMRGateway/WPSD/Pi-Star when connecting to Brandmeister.
+Packet framing (tags, RPTL/RPTK/RPTC/RPTPING/RPTCL builders, master
+packet `classify`) is `dmr-wire/src/homebrew.rs`; the session (auth
+retransmit, keepalive, reconnect) is `bridge/src/homebrew_client.rs`,
+and the BM RPTC field values are `bridge/src/network.rs`.  Implements
+the client side of the Homebrew-variant protocol used by
+DMRGateway/WPSD/Pi-Star when connecting to Brandmeister.
 
 BM uses Homebrew-style RPTL/RPTK/RPTC auth and RPTPING keepalive, but it is
 NOT pure HBlink3 Homebrew -- BM validates the RPTC config content beyond
@@ -439,8 +469,8 @@ Implemented in `dmr-wire/src/{bptc,embedded_lc,rs,fec,sync,frame}.rs`:
 
 ### PTT State Machine
 
-Implemented in `dmr-wire/src/voice/ptt.rs` as `PttMachine`; the
-`voice_task` event-loop dispatcher lives in `dmr-wire/src/voice.rs`.
+Implemented in `dmr-gateway/src/ptt.rs` as `PttMachine`; the
+`voice_task` event-loop dispatcher lives in `dmr-gateway/src/lib.rs`.
 
 States: `Idle` / `Rx(RxCall)` / `RxHang(deadline)` / `Tx(TxCall)` /
 `TxTail(TxTail)`.  Half-duplex: RX and RxHang block TX; TX and
@@ -609,7 +639,7 @@ specific RATEP configuration (3600x2450).
 
 **Vocoder runs on its own thread; half-duplex, head-of-line.** One
 DV3000 chip serves both directions.  The `Codec` is owned by a
-dedicated OS thread (`dmr-wire/src/voice/codec_thread.rs`);
+dedicated OS thread (`dmr-gateway/src/codec_thread.rs`);
 `voice_task` posts each encode / decode / flush / reset as a job on a
 FIFO and awaits a oneshot reply, so calls stay strictly ordered with
 no lock and never block a tokio worker.  A stuck chip still stalls
@@ -622,7 +652,7 @@ next call sees it gone and cancels the bridge (`fatal_vocoder`);
 the bridge then exits non-zero so systemd records a failure.
 
 **`try_send` drop warnings are problem sentinels, not noise.** The
-logs in `dmr-wire/src/voice/ptt.rs` ("audio tx channel full,
+logs in `dmr-gateway/src/ptt.rs` ("audio tx channel full,
 dropping voice burst" and "DMRD out voice budget full, dropping packet")
 should never fire in steady state -- the channels have 16-64 slots of
 headroom and pacers drain promptly.  If either appears in
@@ -658,7 +688,7 @@ discarded on reconnect anyway, so we drop them at the producer with
 a log line rather than stall voice_task.
 
 **DMRD egress is one ordered FIFO with two backpressure classes**
-(`dmr_wire::voice::outbound`).  A TX stream must hit the wire as
+(`dmr_gateway::outbound`).  A TX stream must hit the wire as
 header -> voice bursts -> terminator; separate voice and control
 queues let the consumer reorder them (a terminator overtaking the
 final flushed burst makes BM see voice after end-of-call), so every

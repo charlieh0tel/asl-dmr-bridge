@@ -77,9 +77,8 @@ pub enum ControlEvent {
 //
 // DMR types (`Slot`, `Destination`, `Direction`)
 // mirror ETSI TS 102 361 wire shapes and are the only config types
-// this crate exposes.  The binary's `crate::config::GatewayMode`,
-// `crate::types::TimeSlot`, and `crate::config::CallType` are
-// application-layer aliases; translation happens at `VoiceConfig`
+// this crate exposes.  The binary's `config::GatewayMode` and
+// `config::CallType` are application-layer aliases; translation happens at `VoiceConfig`
 // construction in `main.rs`, not here.  This keeps the gateway
 // free of application types.
 
