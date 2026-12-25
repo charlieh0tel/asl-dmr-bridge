@@ -100,9 +100,10 @@ pub(super) const STREAM_LOCK: Duration = BURST_INTERVAL.saturating_mul(SUPERFRAM
 /// MMDVMHost does on duplex RF (`NO_HEADERS_DUPLEX`).
 pub(super) const TX_HEADERS: usize = 3;
 
-/// Voice bursts a TX call may hold waiting for their burst slots
-/// (one superframe, 360 ms).  Past it a new burst is dropped, so an
-/// FM audio backlog cannot build TX latency without bound.
+/// Voice bursts a TX call may hold behind its headers (one
+/// superframe, 360 ms).  Past it the oldest is dropped, so FM audio
+/// arriving faster than real time cannot build TX latency without
+/// bound.
 pub(super) const TX_VOICE_BACKLOG: usize = SUPERFRAME_BURSTS as usize;
 
 /// How long packets of an RX stream that ended normally (terminator
@@ -151,8 +152,8 @@ pub(crate) struct TxCall {
     pub(crate) started: Instant,
     /// When keyed FM audio last arrived; drives `fm_idle_timeout`.
     pub(crate) last_audio: Instant,
-    /// Headers and voice waiting for their burst slots; handed to
-    /// the call's `TxTail`.
+    /// Headers waiting for their burst slots, and voice held behind
+    /// them; handed to the call's `TxTail`.
     pub(crate) pacer: TxPacer,
     /// Pre-encoded embedded-LC fragment sets cycled across
     /// superframes.  Without a Talker Alias, one entry: the voice LC.
@@ -182,16 +183,21 @@ enum TxPacket {
     Voice(VoiceBurst),
 }
 
-/// Releases a TX call's packets in order, at most one per
-/// `BURST_INTERVAL`, as a radio keys them on air: the voice LC
-/// headers take the first slots and voice follows the last of them
-/// (MMDVMHost queues its RF headers ahead of the voice the same way).
-/// A packet whose slot has come with nothing waiting goes at once.
+/// Releases a TX call's packets in order.  Control packets (voice
+/// LC headers, terminator) take one burst slot (`BURST_INTERVAL`)
+/// each, as a radio keys them on air; MMDVMHost queues its 3 RF
+/// headers into the modem's slot queue the same way.  During the call
+/// voice is not paced: bursts held behind the headers go back to back
+/// right after the last one, later bursts as soon as they are ready.
+/// In the tail (`pace_voice`) every packet takes a slot.
 pub(crate) struct TxPacer {
-    /// Packets waiting for their slots, in wire order.
+    /// Packets waiting, in wire order.
     queue: VecDeque<TxPacket>,
-    /// Earliest time the next packet may go.
+    /// Earliest time the next paced packet may go: one slot after
+    /// the last packet released.
     pub(crate) next_send: Instant,
+    /// Voice takes a slot too (call tail), not just control.
+    pace_voice: bool,
 }
 
 impl TxPacer {
@@ -199,12 +205,17 @@ impl TxPacer {
         Self {
             queue: VecDeque::new(),
             next_send: now,
+            pace_voice: false,
         }
+    }
+
+    fn paced(&self, pkt: &TxPacket) -> bool {
+        self.pace_voice || matches!(pkt, TxPacket::Control { .. })
     }
 
     /// `pkt` back if it may go now, else queue it behind the rest.
     fn offer(&mut self, pkt: TxPacket, now: Instant) -> Option<TxPacket> {
-        if self.queue.is_empty() && now >= self.next_send {
+        if self.queue.is_empty() && (!self.paced(&pkt) || now >= self.next_send) {
             self.next_send = now + BURST_INTERVAL;
             return Some(pkt);
         }
@@ -212,16 +223,21 @@ impl TxPacer {
         None
     }
 
-    /// The next queued packet, if its slot has come.
+    /// The next queued packet, if it may go now.
     fn pop_due(&mut self, now: Instant) -> Option<TxPacket> {
-        if now < self.next_send {
+        let paced = self.paced(self.queue.front()?);
+        if paced && now < self.next_send {
             return None;
         }
         let pkt = self.queue.pop_front()?;
-        // Anchored on schedule so wake-up jitter does not accumulate,
-        // but never in the past: a late wake must not release the
-        // rest as a clump.
-        self.next_send = (self.next_send + BURST_INTERVAL).max(now);
+        self.next_send = if paced {
+            // Anchored on schedule so wake-up jitter does not
+            // accumulate, but never in the past: a late wake must not
+            // release the rest as a clump.
+            (self.next_send + BURST_INTERVAL).max(now)
+        } else {
+            now + BURST_INTERVAL
+        };
         Some(pkt)
     }
 
@@ -236,6 +252,19 @@ impl TxPacer {
             .iter()
             .filter(|p| matches!(p, TxPacket::Voice(_)))
             .count()
+    }
+
+    /// Drop the oldest queued voice burst; `true` if there was one.
+    fn drop_oldest_voice(&mut self) -> bool {
+        let Some(i) = self
+            .queue
+            .iter()
+            .position(|p| matches!(p, TxPacket::Voice(_)))
+        else {
+            return false;
+        };
+        self.queue.remove(i);
+        true
     }
 }
 
@@ -910,6 +939,7 @@ impl PttMachine {
         let voice = self.flush_tx(&mut tx).await;
         let terminator = self.build_tx_lc(&mut tx, VoiceLcKind::Terminator);
         let mut pacer = tx.pacer;
+        pacer.pace_voice = true;
         pacer.queue.extend(voice.into_iter().map(TxPacket::Voice));
         pacer.queue.push_back(TxPacket::Control {
             pkt: terminator,
@@ -1287,11 +1317,12 @@ impl PttMachine {
             }
             let vseq = tx.vseq.index();
             match self.build_tx_voice(&pcm, &mut tx).await {
-                Some(_) if tx.pacer.voice_backlog() >= TX_VOICE_BACKLOG => {
-                    warn!(stream_id = %tx.stream_id, vseq, "TX voice backlog full, dropping burst");
-                    self.drop_burst_fm_to_dmr();
-                }
                 Some(burst) => {
+                    if tx.pacer.voice_backlog() >= TX_VOICE_BACKLOG && tx.pacer.drop_oldest_voice()
+                    {
+                        warn!(stream_id = %tx.stream_id, "TX voice backlog full, dropping oldest burst");
+                        self.drop_burst_fm_to_dmr();
+                    }
                     debug!(stream_id = %tx.stream_id, vseq, "TX voice");
                     self.pace_tx_packet(&mut tx.pacer, TxPacket::Voice(burst));
                 }
@@ -1332,7 +1363,7 @@ impl PttMachine {
                         self.end_tx_call(tx, TerminationReason::FmIdleTimeout).await,
                     );
                 } else {
-                    if let Some(pkt) = tx.pacer.pop_due(now) {
+                    while let Some(pkt) = tx.pacer.pop_due(now) {
                         self.send_tx_packet(pkt);
                     }
                     self.state = PttState::Tx(tx);
