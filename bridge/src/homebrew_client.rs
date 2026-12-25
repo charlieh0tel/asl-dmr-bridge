@@ -25,7 +25,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::config::RuntimeConfig;
-use crate::network::NetworkProfile;
+use crate::network;
 use dmr_events::StatsEvent;
 use dmr_gateway::ControlEvent;
 use dmr_gateway::outbound::DmrdOutReceiver;
@@ -180,7 +180,6 @@ async fn send_rptcl(socket: &UdpSocket, dmr_id: DmrId) {
 pub(crate) async fn run(
     config: &RuntimeConfig,
     password: &SecretString,
-    profile: &dyn NetworkProfile,
     mut inbound: InboundDmrd,
     mut dmrd_out_rx: DmrdOutReceiver,
     control_tx: mpsc::Sender<ControlEvent>,
@@ -192,7 +191,6 @@ pub(crate) async fn run(
         match connect_once(
             config,
             password,
-            profile,
             &mut inbound,
             &mut dmrd_out_rx,
             &control_tx,
@@ -292,7 +290,6 @@ impl From<NetworkError> for ConnectError {
 async fn connect_once(
     config: &RuntimeConfig,
     password: &SecretString,
-    profile: &dyn NetworkProfile,
     inbound: &mut InboundDmrd,
     dmrd_out_rx: &mut DmrdOutReceiver,
     control_tx: &mpsc::Sender<ControlEvent>,
@@ -334,7 +331,7 @@ async fn connect_once(
     };
     info!("connecting to master at {addr}");
 
-    authenticate(&socket, config, password, profile, &cancel).await?;
+    authenticate(&socket, config, password, &cancel).await?;
     info!("authenticated with master");
 
     // Drain stale outbound DMRD packets from a prior session.
@@ -364,7 +361,6 @@ async fn authenticate(
     socket: &UdpSocket,
     config: &RuntimeConfig,
     password: &SecretString,
-    profile: &dyn NetworkProfile,
     cancel: &CancellationToken,
 ) -> Result<(), NetworkError> {
     // Overall deadline covers the whole auth sequence so a server sending
@@ -374,7 +370,7 @@ async fn authenticate(
         _ = cancel.cancelled() => Err(NetworkError::AuthCancelled),
         result = tokio::time::timeout(
             AUTH_TIMEOUT,
-            authenticate_inner(socket, config, password, profile),
+            authenticate_inner(socket, config, password),
         ) => {
             match result {
                 Ok(inner) => inner,
@@ -433,7 +429,6 @@ async fn authenticate_inner(
     socket: &UdpSocket,
     config: &RuntimeConfig,
     password: &SecretString,
-    profile: &dyn NetworkProfile,
 ) -> Result<(), NetworkError> {
     let mut buf = [0u8; MAX_RECV];
     let dmr_id = config.peer.dmr_id;
@@ -467,7 +462,7 @@ async fn authenticate_inner(
         socket,
         &mut buf,
         "RPTC",
-        &profile.config_packet(config),
+        &network::config_packet(config),
         |data| expect_rptack(data, "RPTC", "config"),
     )
     .await?;
@@ -636,8 +631,6 @@ mod tests {
     use dmr_wire::homebrew::TAG_RPTACK;
     use dmr_wire::homebrew::TAG_RPTK;
     use dmr_wire::homebrew::TAG_RPTL;
-
-    use crate::network::brandmeister::Brandmeister;
 
     fn test_dmr_id() -> DmrId {
         DmrId::try_from(1234567).unwrap()
@@ -972,7 +965,7 @@ mod tests {
         let password = SecretString::from("pw");
         let cancel = CancellationToken::new();
         let (auth, rptl_seen) = tokio::join!(
-            authenticate(&bridge, &config, &password, &Brandmeister, &cancel),
+            authenticate(&bridge, &config, &password, &cancel),
             fake_master,
         );
         auth.expect("auth should survive one lost RPTL");
