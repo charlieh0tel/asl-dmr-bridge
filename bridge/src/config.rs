@@ -184,8 +184,9 @@ pub(crate) struct AgcConfig {
 }
 
 impl Default for AgcConfig {
-    /// Defaults shared by both directions; per-direction tuning lives
-    /// in `AgcSection::default`.
+    /// Defaults for both directions.  A partial `[agc.*]` table fills
+    /// its missing keys from here, so per-direction defaults would
+    /// only apply when the table is absent; keep one set.
     fn default() -> Self {
         Self {
             enabled: false,
@@ -201,27 +202,13 @@ impl Default for AgcConfig {
 }
 
 /// Both AGC directions, configured independently.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct AgcSection {
     /// AGC on the DMR -> FM (vocoder-decoded PCM out to USRP) path.
     pub(crate) dmr_to_fm: AgcConfig,
-    /// AGC on the FM -> DMR (USRP PCM in to vocoder) path.  Default
-    /// target is hotter (-3 dBFS) than dmr_to_fm because the FM-side
-    /// input has wider variance and tends to come in quiet.
+    /// AGC on the FM -> DMR (USRP PCM in to vocoder) path.
     pub(crate) fm_to_dmr: AgcConfig,
-}
-
-impl Default for AgcSection {
-    fn default() -> Self {
-        Self {
-            dmr_to_fm: AgcConfig::default(),
-            fm_to_dmr: AgcConfig {
-                target_dbfs: -3.0,
-                ..AgcConfig::default()
-            },
-        }
-    }
 }
 
 /// Per-direction look-ahead peak limiter (2 ms look-ahead, smoothed
@@ -1084,6 +1071,17 @@ keepalive_missed_limit = 3
             let cfg = parse(&config).unwrap_or_else(|e| panic!("{text}: {e}"));
             assert_eq!(cfg.dmr.hang_time, expected, "{text}");
         }
+    }
+
+    /// A table that sets only `enabled` takes every other key from the
+    /// same defaults as an absent table.
+    #[test]
+    fn partial_agc_table_uses_defaults() {
+        let cfg = parse(&format!("{MINIMAL}\n[agc.fm_to_dmr]\nenabled = true\n")).expect("parse");
+        let absent = AgcConfig::default();
+        assert!(cfg.agc.fm_to_dmr.enabled);
+        assert_eq!(cfg.agc.fm_to_dmr.target_dbfs, absent.target_dbfs);
+        assert_eq!(cfg.agc.dmr_to_fm.target_dbfs, absent.target_dbfs);
     }
 
     /// The example selects thumbdv (other vocoder sections commented
