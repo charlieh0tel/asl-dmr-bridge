@@ -18,12 +18,13 @@ use dmr_events::CallsignLookup;
 use dmr_events::MetaEvent;
 use dmr_events::StatsEvent;
 use dmr_types::ColorCode;
+use dmr_types::Destination;
 use dmr_types::DmrId;
 use dmr_types::PCM_SAMPLES;
 use dmr_types::PcmFrame;
 use dmr_types::Slot;
+use dmr_types::StreamId;
 use dmr_types::SubscriberId;
-use dmr_types::Talkgroup;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -31,11 +32,11 @@ use tracing::warn;
 
 use super::audio::AudioFrame;
 use super::audio::VOICE_SAMPLES;
+use super::bptc::VoiceLcKind;
 use super::bptc::decode_voice_lc_burst;
-use super::dmrd::CallType;
+use super::dmrd::Burst;
 use super::dmrd::DMR_DATA_SIZE;
 use super::dmrd::Dmrd;
-use super::dmrd::FrameType;
 
 use outbound::DmrdOutSender;
 
@@ -44,8 +45,6 @@ mod diagnostics;
 pub mod outbound;
 mod ptt;
 
-const DATA_TYPE_VOICE_HEADER: u8 = 1;
-const DATA_TYPE_VOICE_TERMINATOR: u8 = 2;
 const FRAMES_PER_BURST: usize = 3;
 /// Duration of one 160-sample PCM / AMBE frame at 8 kHz, in ms.
 const FRAME_MS: u64 = 20;
@@ -71,7 +70,7 @@ pub enum ControlEvent {
 
 // --- Pure helpers ---
 //
-// DMR-module types (`dmrd::Slot`, `dmrd::CallType`, `Direction`)
+// DMR-module types (`Slot`, `Destination`, `Direction`)
 // mirror ETSI TS 102 361 wire shapes and are the only config types
 // this module exposes.  The binary's `crate::config::GatewayMode`,
 // `crate::types::TimeSlot`, and `crate::config::CallType` are
@@ -84,14 +83,14 @@ pub enum ControlEvent {
 /// the RS(12,9) parity, and cross-checks the LC body's src/dst against
 /// the DMRD header.  Never drops a frame -- just emits warnings if
 /// something is off.
-fn check_voice_lc(pkt: &Dmrd) {
-    let Some(lc) = decode_voice_lc_burst(&pkt.dmr_data, pkt.dtype_vseq) else {
-        warn!(stream_id = pkt.stream_id, "LC BPTC uncorrectable");
+fn check_voice_lc(pkt: &Dmrd, kind: VoiceLcKind) {
+    let Some(lc) = decode_voice_lc_burst(&pkt.dmr_data, kind) else {
+        warn!(stream_id = %pkt.stream_id, "LC BPTC uncorrectable");
         return;
     };
     if lc.bptc_corrected_bits > 0 {
         debug!(
-            stream_id = pkt.stream_id,
+            stream_id = %pkt.stream_id,
             bptc_corrected_bits = lc.bptc_corrected_bits,
             "LC BPTC bits corrected"
         );
@@ -99,68 +98,55 @@ fn check_voice_lc(pkt: &Dmrd) {
     if lc.rs_syndromes != [0, 0, 0] {
         if lc.rs_corrected {
             debug!(
-                stream_id = pkt.stream_id,
+                stream_id = %pkt.stream_id,
                 rs_syndromes = ?lc.rs_syndromes,
                 "LC RS corrected single-byte error"
             );
         } else {
             warn!(
-                stream_id = pkt.stream_id,
+                stream_id = %pkt.stream_id,
                 rs_syndromes = ?lc.rs_syndromes,
                 "LC RS uncorrectable (>= 2 byte errors)"
             );
         }
     }
-    if lc.src_id != pkt.src_id.as_u32() || lc.dst_id != pkt.dst_id {
+    if lc.src_id != pkt.src_id.as_u32() || lc.destination != Some(pkt.destination) {
         warn!(
-            stream_id = pkt.stream_id,
+            stream_id = %pkt.stream_id,
             lc_src = lc.src_id,
-            lc_dst = lc.dst_id,
+            lc_dst = ?lc.destination,
             hdr_src = pkt.src_id.as_u32(),
-            hdr_dst = pkt.dst_id,
+            hdr_dst = ?pkt.destination,
             "LC vs DMRD header mismatch"
         );
     }
 }
 
 fn matches_config(pkt: &Dmrd, config: &VoiceConfig) -> bool {
-    // For group calls, inbound dst_id is the talkgroup we're listening
-    // on.  For private calls, inbound dst_id is our own subscriber ID
-    // (the target the remote peer addressed) -- matching against
-    // config.talkgroup (the TX target) would drop every private reply.
-    let dst_match = match config.call_type {
-        CallType::Group => pkt.dst_id == config.talkgroup.as_u32(),
-        CallType::Unit => pkt.dst_id == config.src_id.as_u32(),
-    };
-    dst_match && pkt.slot == config.slot && pkt.call_type == config.call_type
+    pkt.slot == config.slot && pkt.destination == config.rx_destination()
 }
 
 /// Generate a fresh 32-bit stream ID for an outgoing voice call.
 /// One `getrandom(2)` syscall per call-key-up; collision probability
 /// across overlapping streams is ~2^-32 which is fine for a stream
 /// disambiguator (Brandmeister also tolerates collisions).
-fn new_stream_id() -> u32 {
+fn new_stream_id() -> StreamId {
     let mut buf = [0u8; 4];
     getrandom::fill(&mut buf).expect("OS entropy source unavailable");
-    u32::from_ne_bytes(buf)
+    StreamId::from(u32::from_ne_bytes(buf))
 }
 
 // --- Audio frame builders ---
 
-fn make_voice_frame(audio: [i16; VOICE_SAMPLES], dmr_stream_id: u32) -> AudioFrame {
-    AudioFrame {
-        keyup: true,
-        samples: Some(audio),
+fn make_voice_frame(samples: [i16; VOICE_SAMPLES], dmr_stream_id: StreamId) -> AudioFrame {
+    AudioFrame::Voice {
+        samples,
         dmr_stream_id: Some(dmr_stream_id),
     }
 }
 
-fn make_unkey_frame(dmr_stream_id: Option<u32>) -> AudioFrame {
-    AudioFrame {
-        keyup: false,
-        samples: None,
-        dmr_stream_id,
-    }
+fn make_unkey_frame(dmr_stream_id: Option<StreamId>) -> AudioFrame {
+    AudioFrame::Unkey { dmr_stream_id }
 }
 
 // --- DMRD builder ---
@@ -168,20 +154,17 @@ fn make_unkey_frame(dmr_stream_id: Option<u32>) -> AudioFrame {
 fn build_dmrd(
     seq: u8,
     config: &VoiceConfig,
-    stream_id: u32,
-    frame_type: FrameType,
-    dtype_vseq: u8,
+    stream_id: StreamId,
+    burst: Burst,
     dmr_data: [u8; DMR_DATA_SIZE],
 ) -> Dmrd {
     Dmrd {
         seq,
         src_id: config.src_id,
-        dst_id: config.talkgroup.as_u32(),
+        destination: config.destination,
         repeater_id: config.repeater_id,
         slot: config.slot,
-        call_type: config.call_type,
-        frame_type,
-        dtype_vseq,
+        burst,
         stream_id,
         dmr_data,
     }
@@ -211,8 +194,9 @@ pub enum Direction {
 pub struct VoiceConfig {
     pub gateway: Direction,
     pub slot: Slot,
-    pub talkgroup: Talkgroup,
-    pub call_type: CallType,
+    /// TX call target: the talkgroup (group call) or the addressee
+    /// (private call).
+    pub destination: Destination,
     pub hang_time: Duration,
     pub stream_timeout: Duration,
     pub tx_timeout: Duration,
@@ -250,6 +234,18 @@ pub struct VoiceConfig {
     pub callsign: String,
 }
 
+impl VoiceConfig {
+    /// Destination of the inbound calls we accept.  A group call is
+    /// heard on the talkgroup we transmit to; a private reply is
+    /// addressed to our own subscriber ID, not to the TX target.
+    fn rx_destination(&self) -> Destination {
+        match self.destination {
+            Destination::Group(_) => self.destination,
+            Destination::Unit(_) => Destination::Unit(self.src_id),
+        }
+    }
+}
+
 /// Per-call diagnostic capture knobs for `PttMachine`.  Pure
 /// observation; no effect on wire output.
 #[derive(Debug, Clone, Default)]
@@ -268,36 +264,52 @@ pub struct PttDiagnostics {
 #[error("vocoder unusable: {0}")]
 pub struct VocoderFailed(String);
 
+/// Channel ends `voice_task` reads from and writes to.
+pub struct VoiceIo {
+    /// Inbound DMRD from the Homebrew client.
+    pub dmrd_in: mpsc::Receiver<Dmrd>,
+    /// FM audio from the FM transport.
+    pub audio_in: mpsc::Receiver<AudioFrame>,
+    /// Out-of-band transport events.
+    pub control_in: mpsc::Receiver<ControlEvent>,
+    pub outputs: VoiceOutputs,
+}
+
+/// Channel ends the PTT machine sends on.
+pub struct VoiceOutputs {
+    /// Decoded audio (and unkeys) to the FM transport.
+    pub audio: mpsc::Sender<AudioFrame>,
+    /// Outbound DMRD to the Homebrew client.
+    pub dmrd: DmrdOutSender,
+    /// Call metadata for the FM transport.
+    pub metadata: mpsc::Sender<MetaEvent>,
+    /// Best-effort stats; `None` disables them.
+    pub stats: Option<mpsc::Sender<StatsEvent>>,
+}
+
 /// All exit paths are graceful (cancel, channel close) and run
 /// `on_shutdown`.  Per-frame errors (decode, send) are logged and the
 /// loop continues.  Returns `Err` only if the codec died, so the
 /// supervisor sees a failure rather than a clean exit.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "voice_task is the bridge's central wiring point: 4 channel ends + optional callsign lookup + vocoder + config + cancel; refactoring into a struct adds indirection without simplifying any single call site."
-)]
 pub async fn voice_task(
-    mut dmrd_rx: mpsc::Receiver<Dmrd>,
-    mut audio_rx: mpsc::Receiver<AudioFrame>,
-    mut control_rx: mpsc::Receiver<ControlEvent>,
-    audio_tx: mpsc::Sender<AudioFrame>,
-    dmrd_out: DmrdOutSender,
-    metadata_tx: mpsc::Sender<MetaEvent>,
-    stats_tx: Option<mpsc::Sender<StatsEvent>>,
+    io: VoiceIo,
     callsign_lookup: Option<CallsignLookup>,
     vocoder: Codec,
     config: VoiceConfig,
     diagnostics: PttDiagnostics,
     cancel: CancellationToken,
 ) -> Result<(), VocoderFailed> {
+    let VoiceIo {
+        mut dmrd_in,
+        mut audio_in,
+        mut control_in,
+        outputs,
+    } = io;
     let mut m = ptt::PttMachine::new(
         config,
         diagnostics,
         vocoder,
-        audio_tx,
-        dmrd_out,
-        metadata_tx,
-        stats_tx,
+        outputs,
         callsign_lookup,
         cancel.clone(),
     );
@@ -315,15 +327,15 @@ pub async fn voice_task(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            event = control_rx.recv() => {
+            event = control_in.recv() => {
                 let Some(event) = event else { break };
                 m.on_control(event).await;
             }
-            pkt = dmrd_rx.recv() => {
+            pkt = dmrd_in.recv() => {
                 let Some(pkt) = pkt else { break };
                 m.on_dmrd(&pkt).await;
             }
-            frame = audio_rx.recv() => {
+            frame = audio_in.recv() => {
                 let Some(frame) = frame else { break };
                 m.on_audio(&frame).await;
             }

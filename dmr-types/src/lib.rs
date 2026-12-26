@@ -26,6 +26,13 @@ const MAX_24BIT: u32 = 0x00FF_FFFF;
 const MAX_COLOR_CODE: u8 = 15;
 const DEFAULT_COLOR_CODE: u8 = 1;
 
+/// Low 3 bytes of `v`, big-endian.  Callers pass values whose range
+/// was checked against `MAX_24BIT` at construction.
+fn to_be_bytes_24(v: u32) -> [u8; 3] {
+    let b = v.to_be_bytes();
+    [b[1], b[2], b[3]]
+}
+
 /// Validation errors from `TryFrom` and `Deserialize` on this crate's
 /// newtypes.  One enum across types so callers can match without
 /// importing per-type error names.
@@ -58,11 +65,8 @@ pub enum InvalidValue {
 /// are a DIFFERENT logical quantity -- use `SubscriberId` there.  For
 /// hotspots with `repeater_id > 2^24`, the TX path must source the
 /// 24-bit subscriber ID from a separately registered subscriber ID;
-/// truncating `repeater_id` would alias onto an unrelated DMR user.
-///
-/// `to_be_bytes_3` enforces that invariant with a deliberate `assert!`
-/// so a mis-routed repeater_id crashes loudly in test/dev rather than
-/// silently emitting impostor traffic in production.
+/// truncating `repeater_id` would alias onto an unrelated DMR user,
+/// so `DmrId` has no 24-bit encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DmrId(u32);
 
@@ -73,18 +77,6 @@ impl DmrId {
 
     pub fn to_be_bytes(self) -> [u8; REPEATER_ID_WIRE_LEN] {
         self.0.to_be_bytes()
-    }
-
-    /// Encode as 3 big-endian bytes for DMRD `src_id`/`dst_id`.
-    /// Panics if the ID exceeds 24 bits -- intentional; see type doc.
-    pub fn to_be_bytes_3(self) -> [u8; 3] {
-        assert!(
-            self.0 <= MAX_24BIT,
-            "DMR ID {} exceeds 24-bit max for 3-byte encoding",
-            self.0
-        );
-        let b = self.0.to_be_bytes();
-        [b[1], b[2], b[3]]
     }
 }
 
@@ -131,9 +123,7 @@ impl SubscriberId {
     }
 
     pub fn to_be_bytes_3(self) -> [u8; 3] {
-        // Range enforced at construction, so direct slice is safe.
-        let b = self.0.to_be_bytes();
-        [b[1], b[2], b[3]]
+        to_be_bytes_24(self.0)
     }
 }
 
@@ -178,9 +168,7 @@ impl Talkgroup {
     }
 
     pub fn to_be_bytes_3(self) -> [u8; 3] {
-        // Range enforced at construction, so direct slice is safe.
-        let b = self.0.to_be_bytes();
-        [b[1], b[2], b[3]]
+        to_be_bytes_24(self.0)
     }
 }
 
@@ -212,6 +200,60 @@ impl<'de> Deserialize<'de> for Talkgroup {
 impl Serialize for Talkgroup {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_u32(self.0)
+    }
+}
+
+/// Group vs unit (private) call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallType {
+    Group,
+    Unit,
+}
+
+/// Addressee of a DMR call: the 24-bit on-air `dst_id` together with
+/// the call type that gives it meaning (DMRD flag bit 6, voice LC
+/// FLCO).  A group call targets a talkgroup, a unit (private) call a
+/// subscriber; both IDs are range-checked at construction, so the
+/// 3-byte wire encoding cannot fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Destination {
+    Group(Talkgroup),
+    Unit(SubscriberId),
+}
+
+impl Destination {
+    /// Validate a wire `dst_id` for `call_type`.
+    pub fn new(call_type: CallType, id: u32) -> Result<Self, InvalidValue> {
+        Ok(match call_type {
+            CallType::Group => Destination::Group(Talkgroup::try_from(id)?),
+            CallType::Unit => Destination::Unit(SubscriberId::try_from(id)?),
+        })
+    }
+
+    pub fn call_type(self) -> CallType {
+        match self {
+            Destination::Group(_) => CallType::Group,
+            Destination::Unit(_) => CallType::Unit,
+        }
+    }
+
+    /// The bare 24-bit ID (talkgroup or subscriber).
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Destination::Group(tg) => tg.as_u32(),
+            Destination::Unit(id) => id.as_u32(),
+        }
+    }
+
+    pub fn to_be_bytes_3(self) -> [u8; 3] {
+        to_be_bytes_24(self.as_u32())
+    }
+}
+
+/// The bare ID, like the wire `dst_id`; the call type is not shown.
+impl fmt::Display for Destination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.as_u32())
     }
 }
 
@@ -316,6 +358,29 @@ impl Serialize for Slot {
     }
 }
 
+/// Homebrew DMRD `stream_id`: opaque per-call identifier (any 32-bit
+/// value, zero included) shared by every packet of one voice call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StreamId(u32);
+
+impl StreamId {
+    pub fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+impl From<u32> for StreamId {
+    fn from(v: u32) -> Self {
+        StreamId(v)
+    }
+}
+
+impl fmt::Display for StreamId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// PCM samples per DMR voice frame: 160 samples = 20 ms at 8 kHz
 /// (ETSI TS 102 361-2; matches the AMBE-3000R RATEP_DMR encode/
 /// decode unit).
@@ -365,18 +430,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "exceeds 24-bit")]
-    fn dmr_id_to_be_bytes_3_panics_on_large() {
-        DmrId::try_from(MAX_24BIT + 1).unwrap().to_be_bytes_3();
-    }
-
-    #[test]
-    fn dmr_id_to_be_bytes_3() {
-        let id = DmrId::try_from(1234567).unwrap();
-        assert_eq!(id.to_be_bytes_3(), [0x12, 0xD6, 0x87]);
-    }
-
-    #[test]
     fn subscriber_id_zero_rejected() {
         assert_eq!(
             SubscriberId::try_from(0),
@@ -409,6 +462,33 @@ mod tests {
             Talkgroup::try_from(MAX_24BIT + 1),
             Err(InvalidValue::TalkgroupTooLarge(_))
         ));
+    }
+
+    #[test]
+    fn destination_new_by_call_type() {
+        assert_eq!(
+            Destination::new(CallType::Group, 91),
+            Ok(Destination::Group(Talkgroup::try_from(91).unwrap()))
+        );
+        let unit = Destination::new(CallType::Unit, 1234567).unwrap();
+        assert_eq!(
+            unit,
+            Destination::Unit(SubscriberId::try_from(1234567).unwrap())
+        );
+        assert_eq!(unit.call_type(), CallType::Unit);
+        assert_eq!(unit.to_be_bytes_3(), [0x12, 0xD6, 0x87]);
+    }
+
+    #[test]
+    fn destination_new_rejects_out_of_range() {
+        assert_eq!(
+            Destination::new(CallType::Group, 0),
+            Err(InvalidValue::TalkgroupZero)
+        );
+        assert_eq!(
+            Destination::new(CallType::Unit, MAX_24BIT + 1),
+            Err(InvalidValue::SubscriberIdTooLarge(MAX_24BIT + 1))
+        );
     }
 
     #[test]

@@ -8,7 +8,12 @@
 //! Data bit positions cross-checked against DMRGateway BPTC19696.cpp.
 //! Interleave formula: out[i*181 % 196] = deinter[i].
 
+use dmr_types::CallType;
+use dmr_types::Destination;
+use dmr_types::SubscriberId;
+
 use super::dmrd::DMR_DATA_SIZE;
+use super::dmrd::DataType;
 use super::fec::golay_20_8_parity;
 use super::fec::hamming_13_9_correct;
 use super::fec::hamming_13_9_parity;
@@ -112,8 +117,8 @@ fn bptc_encode(data: &[u8; DATA_BITS]) -> [u8; BPTC_BITS] {
     clippy::needless_range_loop,
     reason = "index used for both position and shift"
 )]
-fn encode_slot_type(data_type: u8, color_code: u8) -> [u8; 20] {
-    let info = ((color_code & 0x0F) << 4) | (data_type & 0x0F);
+fn encode_slot_type(data_type: DataType, color_code: u8) -> [u8; 20] {
+    let info = ((color_code & 0x0F) << 4) | data_type.nibble();
     let parity = golay_20_8_parity(info);
 
     let mut bits = [0u8; 20];
@@ -138,12 +143,12 @@ fn encode_slot_type(data_type: u8, color_code: u8) -> [u8; 20] {
 /// terminator).
 ///
 /// `lc_bits`: 96-bit LC payload (individual bits, 0 or 1).
-/// `data_type`: 1 for voice header, 2 for voice terminator.
+/// `data_type`: slot type data type (e.g. `VoiceLcKind::data_type`).
 /// `color_code`: the configured color code.
 /// `sync`: 6-byte SYNC pattern (typically BS_DATA_SYNC).
 pub(crate) fn build_data_burst(
     lc_bits: &[u8; DATA_BITS],
-    data_type: u8,
+    data_type: DataType,
     color_code: u8,
     sync: &[u8; 6],
 ) -> [u8; DMR_DATA_SIZE] {
@@ -185,21 +190,52 @@ pub(crate) fn build_data_burst(
     data
 }
 
+/// A voice call's Full LC burst: the header that opens the call or
+/// the terminator that ends it.  Selects the slot type data type and
+/// the RS(12,9) parity mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VoiceLcKind {
+    Header,
+    Terminator,
+}
+
+impl VoiceLcKind {
+    pub(crate) fn data_type(self) -> DataType {
+        match self {
+            VoiceLcKind::Header => DataType::VoiceLcHeader,
+            VoiceLcKind::Terminator => DataType::TerminatorWithLc,
+        }
+    }
+
+    fn rs_mask(self) -> &'static [u8; 3] {
+        match self {
+            VoiceLcKind::Header => &LC_HEADER_MASK,
+            VoiceLcKind::Terminator => &LC_TERMINATOR_MASK,
+        }
+    }
+}
+
 /// Bits in the LC body alone (PF/Res/FLCO/FID/opts/dst/src), without
 /// the RS(12,9) parity that brings the full LC to 96 bits.  Embedded
 /// LC fragments use this body shape (with a 5-bit CRC instead of RS).
 pub(crate) const LC_BODY_BITS: usize = 72;
+
+/// LC byte 0 low 6 bits (FLCO) for a group voice call.
+const FLCO_GROUP_VOICE: u8 = 0b00_0000;
+/// LC byte 0 low 6 bits (FLCO) for a unit-to-unit voice call.
+const FLCO_UNIT_VOICE: u8 = 0b00_0011;
+/// FLCO bits of LC byte 0 (PF and reserved are the top two).
+const FLCO_MASK: u8 = 0b0011_1111;
 
 /// Build the 72-bit voice LC body (PF/Res/FLCO/FID/opts/dst/src) for
 /// embedded LC encoding.  No RS parity is computed.  Voice header /
 /// terminator construction reuses these bytes via `build_voice_lc`,
 /// which appends RS for the BPTC payload.
 pub(crate) fn build_voice_lc_body(
-    group_call: bool,
-    dst_id: u32,
-    src_id: u32,
+    destination: Destination,
+    src_id: SubscriberId,
 ) -> [u8; LC_BODY_BITS] {
-    let bytes = lc_body_bytes(group_call, dst_id, src_id);
+    let bytes = lc_body_bytes(destination, src_id);
     let mut bits = [0u8; LC_BODY_BITS];
     for (i, &byte) in bytes.iter().enumerate() {
         for bit in 0..8 {
@@ -212,21 +248,17 @@ pub(crate) fn build_voice_lc_body(
 /// Pack the 9 LC body bytes (PF/Res/FLCO + FID + opts + dst(3) + src(3)).
 /// Shared between `build_voice_lc` (which appends RS) and
 /// `build_voice_lc_body`.
-fn lc_body_bytes(group_call: bool, dst_id: u32, src_id: u32) -> [u8; 9] {
+fn lc_body_bytes(destination: Destination, src_id: SubscriberId) -> [u8; 9] {
     let mut payload = [0u8; 9];
     // PF = 0, reserved = 0
-    // FLCO: 0b000000 = group voice, 0b000011 = unit-to-unit voice
-    if !group_call {
-        payload[0] = 0x03;
-    }
+    payload[0] = match destination.call_type() {
+        CallType::Group => FLCO_GROUP_VOICE,
+        CallType::Unit => FLCO_UNIT_VOICE,
+    };
     // FID = 0x00 (standard)
     // Service options = 0x00
-
-    // dst_id (bytes 3-5) and src_id (bytes 6-8) are 24-bit on-air
-    // subscriber fields; panic on overflow (see types::DmrId doc --
-    // silent truncation would impersonate an unrelated user).
-    payload[3..6].copy_from_slice(&super::id_to_24_be(dst_id));
-    payload[6..9].copy_from_slice(&super::id_to_24_be(src_id));
+    payload[3..6].copy_from_slice(&destination.to_be_bytes_3());
+    payload[6..9].copy_from_slice(&src_id.to_be_bytes_3());
     payload
 }
 
@@ -235,25 +267,18 @@ fn lc_body_bytes(group_call: bool, dst_id: u32, src_id: u32) -> [u8; 9] {
 /// Layout: PF(1) + reserved(1) + FLCO(6) + FID(8) + service_opts(8)
 ///         + dst_id(24) + src_id(24) + RS(12,9) parity(24)
 ///
-/// `data_type`: 1 = voice header, 2 = voice terminator (selects RS mask).
-/// Returns individual bits.
+/// `kind` selects the RS mask.  Returns individual bits.
 pub(crate) fn build_voice_lc(
-    group_call: bool,
-    dst_id: u32,
-    src_id: u32,
-    data_type: u8,
+    destination: Destination,
+    src_id: SubscriberId,
+    kind: VoiceLcKind,
 ) -> [u8; DATA_BITS] {
-    let body = lc_body_bytes(group_call, dst_id, src_id);
+    let body = lc_body_bytes(destination, src_id);
     let mut payload = [0u8; 12];
     payload[..9].copy_from_slice(&body);
 
     // RS(12,9) FEC over bytes 0-8 with per-data-type mask.
-    let mask = if data_type == 2 {
-        &LC_TERMINATOR_MASK
-    } else {
-        &LC_HEADER_MASK
-    };
-    let fec = rs_12_9_fec(&body, mask);
+    let fec = rs_12_9_fec(&body, kind.rs_mask());
     payload[9] = fec[0];
     payload[10] = fec[1];
     payload[11] = fec[2];
@@ -285,8 +310,9 @@ pub(crate) struct DecodedVoiceLc {
     /// LC body src_id (bytes 6..8 packed big-endian, 24-bit).
     /// If RS correction succeeded, this is the corrected value.
     pub(crate) src_id: u32,
-    /// LC body dst_id (bytes 3..5 packed big-endian, 24-bit).
-    pub(crate) dst_id: u32,
+    /// LC body FLCO + dst_id (bytes 0 and 3..5).  `None` when the FLCO
+    /// is not group / unit voice or the ID is out of range.
+    pub(crate) destination: Option<Destination>,
     /// RS(12,9) syndromes BEFORE correction (all-zero means the
     /// original codeword was already valid; non-zero means either
     /// correction was applied or the error was uncorrectable).
@@ -378,8 +404,7 @@ pub(crate) fn extract_burst_interleaved(burst: &[u8; DMR_DATA_SIZE]) -> [u8; BPT
     interleaved
 }
 
-/// Decode a voice LC header (`data_type=1`) or terminator
-/// (`data_type=2`) burst into its src_id/dst_id and the RS(12,9)
+/// Decode a voice LC header or terminator burst into its src_id/dst_id and the RS(12,9)
 /// syndromes of its (unmasked) Full LC.  Returns None if the BPTC
 /// matrix is uncorrectable -- e.g. a column had >= 2 bit errors.
 ///
@@ -389,7 +414,7 @@ pub(crate) fn extract_burst_interleaved(burst: &[u8; DMR_DATA_SIZE]) -> [u8; BPT
 /// signals but not authoritative.
 pub(crate) fn decode_voice_lc_burst(
     burst: &[u8; DMR_DATA_SIZE],
-    data_type: u8,
+    kind: VoiceLcKind,
 ) -> Option<DecodedVoiceLc> {
     let interleaved = extract_burst_interleaved(burst);
     let (bits, bptc_corrected_bits) = bptc_decode_correct(&interleaved)?;
@@ -404,14 +429,10 @@ pub(crate) fn decode_voice_lc_burst(
         *byte = v;
     }
 
-    // Unmask the parity bytes per data_type, then build the
-    // codeword in ETSI's (m_8..m_0, p_2, p_1, p_0) order so the
-    // syndrome calc lines up.
-    let mask = if data_type == 2 {
-        &LC_TERMINATOR_MASK
-    } else {
-        &LC_HEADER_MASK
-    };
+    // Unmask the parity bytes per kind, then build the codeword in
+    // ETSI's (m_8..m_0, p_2, p_1, p_0) order so the syndrome calc
+    // lines up.
+    let mask = kind.rs_mask();
     let mut codeword = [0u8; 12];
     codeword[..9].copy_from_slice(&lc[..9]);
     codeword[9] = lc[9] ^ mask[0]; // p_2
@@ -424,12 +445,18 @@ pub(crate) fn decode_voice_lc_burst(
     let rs_corrected = rs_12_9_correct(&mut codeword);
 
     // Extract src/dst from the (possibly corrected) LC body.
+    let call_type = match codeword[0] & FLCO_MASK {
+        FLCO_GROUP_VOICE => Some(CallType::Group),
+        FLCO_UNIT_VOICE => Some(CallType::Unit),
+        _ => None,
+    };
     let dst_id = u32::from_be_bytes([0, codeword[3], codeword[4], codeword[5]]);
+    let destination = call_type.and_then(|c| Destination::new(c, dst_id).ok());
     let src_id = u32::from_be_bytes([0, codeword[6], codeword[7], codeword[8]]);
 
     Some(DecodedVoiceLc {
         src_id,
-        dst_id,
+        destination,
         rs_syndromes,
         rs_corrected,
         bptc_corrected_bits,
@@ -438,7 +465,21 @@ pub(crate) fn decode_voice_lc_burst(
 
 #[cfg(test)]
 mod tests {
+    use dmr_types::Talkgroup;
+
     use super::*;
+
+    fn group(tg: u32) -> Destination {
+        Destination::Group(Talkgroup::try_from(tg).unwrap())
+    }
+
+    fn unit(id: u32) -> Destination {
+        Destination::Unit(sub(id))
+    }
+
+    fn sub(id: u32) -> SubscriberId {
+        SubscriberId::try_from(id).unwrap()
+    }
 
     #[test]
     fn data_positions_count() {
@@ -600,8 +641,8 @@ mod tests {
         let sync = super::super::sync::BS_DATA_SYNC;
         for &(src_id, header_hex, _) in BM_CAPTURES {
             let captured = hex::decode(header_hex).unwrap();
-            let lc = build_voice_lc(true, 91, src_id, 1);
-            let burst = build_data_burst(&lc, 1, 1, &sync);
+            let lc = build_voice_lc(group(91), sub(src_id), VoiceLcKind::Header);
+            let burst = build_data_burst(&lc, DataType::VoiceLcHeader, 1, &sync);
             assert_eq!(burst[..], captured[..], "header mismatch for src={src_id}");
         }
     }
@@ -618,8 +659,8 @@ mod tests {
                 continue;
             }
             let captured = hex::decode(term_hex).unwrap();
-            let lc = build_voice_lc(true, 91, src_id, 2);
-            let burst = build_data_burst(&lc, 2, 1, &sync);
+            let lc = build_voice_lc(group(91), sub(src_id), VoiceLcKind::Terminator);
+            let burst = build_data_burst(&lc, DataType::TerminatorWithLc, 1, &sync);
             assert_eq!(
                 burst[..],
                 captured[..],
@@ -823,13 +864,13 @@ mod tests {
     fn build_data_burst_length() {
         let lc = [0u8; DATA_BITS];
         let sync = [0u8; 6];
-        let burst = build_data_burst(&lc, 1, 1, &sync);
+        let burst = build_data_burst(&lc, DataType::VoiceLcHeader, 1, &sync);
         assert_eq!(burst.len(), DMR_DATA_SIZE);
     }
 
     #[test]
     fn build_voice_lc_group() {
-        let bits = build_voice_lc(true, 9, 12345, 1);
+        let bits = build_voice_lc(group(9), sub(12345), VoiceLcKind::Header);
         // FLCO should be 0 (group voice) -> bits[2..8] = 0
         for (i, &bit) in bits[2..8].iter().enumerate() {
             assert_eq!(bit, 0, "FLCO bit {}", i + 2);
@@ -838,24 +879,15 @@ mod tests {
 
     #[test]
     fn build_voice_lc_private() {
-        let bits = build_voice_lc(false, 12345, 67890, 1);
+        let bits = build_voice_lc(unit(12345), sub(67890), VoiceLcKind::Header);
         // FLCO = 0b000011 -> bits[6]=1, bits[7]=1
         assert_eq!(bits[6], 1);
         assert_eq!(bits[7], 1);
     }
 
     #[test]
-    #[should_panic(expected = "exceeds 24-bit max")]
-    fn build_voice_lc_panics_on_src_id_over_24_bit() {
-        // 24-bit subscriber ID field must reject > 2^24 (e.g. a
-        // 32-bit hotspot repeater_id mistakenly routed as src_id)
-        // rather than truncate onto another user's ID.
-        let _ = build_voice_lc(true, 91, 310_770_201, 1);
-    }
-
-    #[test]
     fn slot_type_encode_length() {
-        let bits = encode_slot_type(1, 1);
+        let bits = encode_slot_type(DataType::VoiceLcHeader, 1);
         assert_eq!(bits.len(), 20);
     }
 
@@ -870,8 +902,8 @@ mod tests {
             hex::decode("018b0aec1234093072c00500446dff57d75df5de327414f832a00ac008c12f82b3")
                 .unwrap();
         let sync = super::super::sync::BS_DATA_SYNC;
-        let lc = build_voice_lc(true, 91, 3151238, 1);
-        let burst = build_data_burst(&lc, 1, 1, &sync);
+        let lc = build_voice_lc(group(91), sub(3151238), VoiceLcKind::Header);
+        let burst = build_data_burst(&lc, DataType::VoiceLcHeader, 1, &sync);
         assert_eq!(
             burst[..],
             captured[..],
@@ -890,7 +922,7 @@ mod tests {
         // rs_corrected=true branch that live tests alone don't hit.
         let sync = super::super::sync::BS_DATA_SYNC;
         let src_id = 3_151_238u32;
-        let lc_bits = build_voice_lc(true, 91, src_id, 1);
+        let lc_bits = build_voice_lc(group(91), sub(src_id), VoiceLcKind::Header);
         // LC byte 6 spans bits [48..56] MSB-first.  XOR the entire
         // byte to flip all 8 bits so it's a single-byte RS error
         // rather than a BPTC-correctable single-bit error.
@@ -898,10 +930,10 @@ mod tests {
         for b in &mut corrupted[48..56] {
             *b ^= 1;
         }
-        let burst = build_data_burst(&corrupted, 1, 1, &sync);
-        let decoded = decode_voice_lc_burst(&burst, 1).expect("BPTC decode");
+        let burst = build_data_burst(&corrupted, DataType::VoiceLcHeader, 1, &sync);
+        let decoded = decode_voice_lc_burst(&burst, VoiceLcKind::Header).expect("BPTC decode");
         assert!(decoded.rs_corrected, "expected RS to correct single byte");
         assert_eq!(decoded.src_id, src_id, "RS correction produced wrong src");
-        assert_eq!(decoded.dst_id, 91);
+        assert_eq!(decoded.destination, Some(group(91)));
     }
 }

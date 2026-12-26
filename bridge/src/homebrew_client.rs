@@ -32,6 +32,7 @@ use dmr_events::StatsEvent;
 use dmr_types::DmrId;
 use dmr_types::REPEATER_ID_WIRE_LEN;
 use dmr_wire::dmrd::Dmrd;
+use dmr_wire::dmrd::DmrdError;
 use dmr_wire::voice::ControlEvent;
 use dmr_wire::voice::outbound::DmrdOutReceiver;
 
@@ -102,6 +103,10 @@ const AUTH_RETRANSMIT: Duration = Duration::from_secs(2);
 const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
+/// At most one "DMRD parse error" warn per this interval; a
+/// misbehaving peer can send malformed DMRD at the full packet rate.
+const PARSE_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Exponential reconnect-delay state machine.  `current()` is the
 /// next sleep duration; `double()` advances after the failure;
 /// `reset()` returns to the initial value (called when the prior
@@ -140,7 +145,7 @@ impl ReconnectBackoff {
 pub(crate) enum InboundEvent {
     Pong,
     Dmrd(Dmrd),
-    DmrdParseError(dmr_wire::dmrd::DmrdError),
+    DmrdParseError(DmrdError),
     MasterNak,
     MasterDisconnect,
     RptAck,
@@ -294,15 +299,55 @@ pub(crate) async fn run(
     }
 }
 
+/// Rate limit for a warn a peer can trigger per packet: the first
+/// event logs, then at most one per `interval`, carrying the count
+/// suppressed since the previous log.
+struct LogThrottle {
+    interval: Duration,
+    /// When the last logged event was; `None` before the first.
+    last_logged: Option<Instant>,
+    /// Events suppressed since `last_logged`.
+    suppressed: u64,
+}
+
+impl LogThrottle {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_logged: None,
+            suppressed: 0,
+        }
+    }
+
+    /// Record one event.  `Some(n)` if it should be logged, `n` being
+    /// the events suppressed before it; `None` to suppress it.
+    fn hit(&mut self) -> Option<u64> {
+        let now = Instant::now();
+        match self.last_logged {
+            Some(at) if now.duration_since(at) < self.interval => {
+                self.suppressed += 1;
+                None
+            }
+            _ => {
+                self.last_logged = Some(now);
+                Some(std::mem::take(&mut self.suppressed))
+            }
+        }
+    }
+}
+
 /// Inbound DMRD hand-off to voice_task.  `try_send`, not
 /// `send().await`: a stalled voice_task must not stall pong handling
 /// and pings, or the session drops on missed pongs.  Drops are
 /// counted in stats and warned once per run of consecutive drops.
+/// Malformed packets are counted in stats and warned at most once
+/// per `PARSE_ERROR_LOG_INTERVAL`.
 pub(crate) struct InboundDmrd {
     tx: mpsc::Sender<Dmrd>,
     stats: Option<mpsc::Sender<StatsEvent>>,
     /// Packets dropped since the last successful hand-off.
     dropped: u64,
+    parse_error_log: LogThrottle,
 }
 
 impl InboundDmrd {
@@ -311,6 +356,22 @@ impl InboundDmrd {
             tx,
             stats,
             dropped: 0,
+            parse_error_log: LogThrottle::new(PARSE_ERROR_LOG_INTERVAL),
+        }
+    }
+
+    /// Count a malformed inbound packet; warn, rate-limited.
+    fn parse_error(&mut self, e: &DmrdError) {
+        if let Some(stats) = &self.stats {
+            let _ = stats.try_send(StatsEvent::DmrdParseError);
+        }
+        match self.parse_error_log.hit() {
+            Some(0) => warn!("DMRD parse error: {e}"),
+            Some(suppressed) => warn!(
+                "DMRD parse error: {e} ({suppressed} more suppressed in the last {:?})",
+                PARSE_ERROR_LOG_INTERVAL
+            ),
+            None => {}
         }
     }
 
@@ -607,20 +668,17 @@ async fn keepalive_loop(
                         debug!(
                             seq = pkt.seq,
                             src_id = pkt.src_id.as_u32(),
-                            dst_id = pkt.dst_id,
-                            stream_id = pkt.stream_id,
+                            dst_id = pkt.destination.as_u32(),
+                            stream_id = %pkt.stream_id,
                             slot = ?pkt.slot,
-                            frame_type = ?pkt.frame_type,
-                            dtype_vseq = pkt.dtype_vseq,
+                            burst = ?pkt.burst,
                             "DMRD rx"
                         );
                         if !inbound.forward(pkt) {
                             return Ok(());
                         }
                     }
-                    InboundEvent::DmrdParseError(e) => {
-                        warn!("DMRD parse error: {e}");
-                    }
+                    InboundEvent::DmrdParseError(e) => inbound.parse_error(&e),
                     InboundEvent::MasterNak => {
                         return Err(NetworkError::MasterNak { stage: "keepalive" });
                     }
@@ -943,6 +1001,46 @@ mod tests {
             b.double();
             assert_eq!(b.current(), BACKOFF_MAX);
         }
+    }
+
+    // --- LogThrottle / parse errors ---
+
+    #[tokio::test(start_paused = true)]
+    async fn log_throttle_logs_first_then_one_per_interval_with_count() {
+        let mut t = LogThrottle::new(PARSE_ERROR_LOG_INTERVAL);
+        assert_eq!(t.hit(), Some(0));
+        for _ in 0..3 {
+            tokio::time::advance(PARSE_ERROR_LOG_INTERVAL / 4).await;
+            assert_eq!(t.hit(), None);
+        }
+        tokio::time::advance(PARSE_ERROR_LOG_INTERVAL / 4).await;
+        assert_eq!(t.hit(), Some(3));
+        // Window re-anchors on each logged event.
+        tokio::time::advance(PARSE_ERROR_LOG_INTERVAL - Duration::from_millis(1)).await;
+        assert_eq!(t.hit(), None);
+        tokio::time::advance(PARSE_ERROR_LOG_INTERVAL).await;
+        assert_eq!(t.hit(), Some(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parse_error_counts_every_packet_in_stats() {
+        let (dmrd_tx, _dmrd_rx) = mpsc::channel(1);
+        let (stats_tx, mut stats_rx) = mpsc::channel(8);
+        let mut inbound = InboundDmrd::new(dmrd_tx, Some(stats_tx));
+        let InboundEvent::DmrdParseError(e) = classify(b"DMRD\x00\x01\x02") else {
+            panic!("expected a parse error");
+        };
+        for _ in 0..3 {
+            inbound.parse_error(&e);
+        }
+        for _ in 0..3 {
+            assert!(matches!(
+                stats_rx.try_recv(),
+                Ok(StatsEvent::DmrdParseError)
+            ));
+        }
+        assert!(stats_rx.try_recv().is_err());
+        assert_eq!(inbound.parse_error_log.suppressed, 2);
     }
 
     // --- keepalive_loop ---

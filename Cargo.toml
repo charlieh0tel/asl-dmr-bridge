@@ -52,3 +52,23 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2.5.8"
 wiremock = "0.6.5"
+
+# Optimize the neural inference stack in dev/test builds:
+# ambe/tests/neural_parity.rs takes ~150 s per bundle with tract at
+# opt-level 0, ~5 s optimized.  Release builds are unaffected.
+[profile.dev.package.ndarray]
+opt-level = 3
+[profile.dev.package.tract-core]
+opt-level = 3
+[profile.dev.package.tract-data]
+opt-level = 3
+[profile.dev.package.tract-hir]
+opt-level = 3
+[profile.dev.package.tract-linalg]
+opt-level = 3
+[profile.dev.package.tract-nnef]
+opt-level = 3
+[profile.dev.package.tract-onnx]
+opt-level = 3
+[profile.dev.package.tract-onnx-opl]
+opt-level = 3

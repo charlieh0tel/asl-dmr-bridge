@@ -418,11 +418,7 @@ async fn async_main() -> anyhow::Result<()> {
             config::GatewayMode::FmToDmr => dmr_wire::voice::Direction::FmToDmr,
         },
         slot: config.dmr.slot,
-        talkgroup: config.dmr.talkgroup,
-        call_type: match config.dmr.call_type {
-            config::CallType::Group => dmr_wire::dmrd::CallType::Group,
-            config::CallType::Private => dmr_wire::dmrd::CallType::Unit,
-        },
+        destination: config.dmr.destination(),
         hang_time: config.dmr.hang_time,
         stream_timeout: config.dmr.stream_timeout,
         tx_timeout: config.dmr.tx_timeout,
@@ -448,14 +444,19 @@ async fn async_main() -> anyhow::Result<()> {
     let voice = spawn_branch(&cancel, {
         let cancel = cancel.clone();
         async move {
+            let io = dmr_wire::voice::VoiceIo {
+                dmrd_in: dmrd_in_rx,
+                audio_in: audio_in_rx,
+                control_in: voice_ctl_rx,
+                outputs: dmr_wire::voice::VoiceOutputs {
+                    audio: audio_out_tx,
+                    dmrd: dmrd_out_tx,
+                    metadata: metadata_tx,
+                    stats: Some(stats_tx),
+                },
+            };
             dmr_wire::voice::voice_task(
-                dmrd_in_rx,
-                audio_in_rx,
-                voice_ctl_rx,
-                audio_out_tx,
-                dmrd_out_tx,
-                metadata_tx,
-                Some(stats_tx),
+                io,
                 callsign_lookup,
                 vocoder,
                 voice_config,

@@ -115,6 +115,11 @@ Voice payload: 160 x i16 = 320 bytes (20 ms at 8 kHz slin16).
 
 Unkey (PTT release): header-only packet with keyup=0, no audio payload.
 
+Between the USRP tasks and `voice_task`, `dmr_wire::audio::AudioFrame`
+is either `Voice` (one 20 ms PCM frame) or `Unkey`.  `rx_task` drops a
+header-only keyup: it carries no audio, and the first voice frame keys
+the call.
+
 No existing Rust crate implements this protocol. See `bridge/src/usrp.rs`.
 
 DMR->FM pacing: `tx_task` sends voice frames on an absolute 20 ms
@@ -321,6 +326,12 @@ stream_id      [4]   unique per transmission
 dmr_data      [33]   assembled DMR voice frame (see DMR Frame Assembly)
 ```
 
+`dmr_wire::dmrd::Dmrd` holds `dst_id` and the call-type flag together
+as `dmr_types::Destination` (`Group(Talkgroup)` or
+`Unit(SubscriberId)`), and the voice LC builders take the same type.
+Parsing validates every ID (a zero or out-of-range `dst_id` is a parse
+error), so serializing cannot fail.
+
 #### Keepalive
 
 Send `RPTPING + repeater_id` every 5 seconds. Expect `MSTPONG`. Track last pong
@@ -389,7 +400,11 @@ deinterleaved codeword makes chip FEC fail and output silence.
 A voice superframe is: voice LC header, then repeating A-F voice bursts
 (each carrying 3 AMBE codewords = 60 ms of audio), ending with a voice
 terminator.  The DMRD flag byte carries frame_type + dtype_vseq so we can
-track position without decoding the embedded signaling.
+track position without decoding the embedded signaling.  `Dmrd` holds
+the pair as `dmrd::Burst`: `Voice(VoiceSeq)` (A-F), `VoiceSync` (burst
+A, dtype_vseq ignored on parse and sent as 0), or `Data(DataType)`
+(ETSI data type, reserved codes kept).  A voice sequence past F is a
+parse error.
 
 #### Test data
 
@@ -600,6 +615,13 @@ session would drop on missed pongs.  Each drop is counted as
 `dmrd_in_drops` in the stats heartbeat / summary, apart from the
 per-direction frame `drops` (a dropped mid-stream voice packet is
 also counted there, via the RX seq gap it leaves).
+
+Inbound DMRD that fails to parse (e.g. dst_id 0, voice sequence past
+F) is counted as `dmrd_parse_errors` in the heartbeat / summary.  A
+misbehaving peer can send it at the full packet rate, so the "DMRD
+parse error" warn fires on the first one and then at most once per
+`PARSE_ERROR_LOG_INTERVAL` (60 s), with the count suppressed since
+the previous warn.
 
 The audio-tx side uses `mpsc::Sender::try_reserve_many` to reserve
 all three voice-burst slots atomically: a partial burst would

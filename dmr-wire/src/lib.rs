@@ -51,18 +51,3 @@ pub(crate) mod rs;
 pub(crate) mod sync;
 pub(crate) mod talker_alias;
 pub mod voice;
-
-/// Maximum value of a 24-bit DMR on-air subscriber ID.
-const MAX_DMR_ID_24BIT: u32 = 0x00FF_FFFF;
-
-/// Encode a raw `u32` DMR ID as 3 big-endian bytes for the 24-bit
-/// on-air src_id/dst_id fields.  Panics if `id > 2^24` -- silent
-/// truncation would impersonate an unrelated subscriber.
-pub(crate) fn id_to_24_be(id: u32) -> [u8; 3] {
-    assert!(
-        id <= MAX_DMR_ID_24BIT,
-        "DMR ID {id} exceeds 24-bit max for 3-byte wire encoding"
-    );
-    let b = id.to_be_bytes();
-    [b[1], b[2], b[3]]
-}
