@@ -111,17 +111,26 @@ fn main() {
     println!("cargo:rerun-if-changed=vendor/md380_vocoder_dynarmic/CMakeLists.txt");
 }
 
-/// Clone dynarmic into `workspace_root/target/dynarmic-src` if not already
-/// present.  The clone runs with CWD set to the workspace parent so git
-/// starts outside the workspace and cannot discover the workspace .git.
-/// Returns the path to the cloned source tree.
+/// Upstream dynarmic repository (archived mirror).
+const DYNARMIC_URL: &str = "https://github.com/yuzu-mirror/dynarmic.git";
+
+/// dynarmic commit every build uses, so source builds are reproducible.
+const DYNARMIC_COMMIT: &str = "9d4582339990d4eae53f1dc7160686920fc2075c";
+
+/// Fetch dynarmic at `DYNARMIC_COMMIT` into
+/// `workspace_root/target/dynarmic-src` unless that commit is already
+/// checked out there.  Git runs with CWD set to the workspace parent so
+/// it starts outside the workspace and cannot discover the workspace
+/// .git.  Returns the path to the source tree.
 fn ensure_dynarmic_src(workspace_root: &Path) -> PathBuf {
     let src_dir = workspace_root.join("target/dynarmic-src");
     // Require the worktree, not just .git: CI restores a pruned target/ from
     // its build cache, which can leave .git without the sources.  Trusting
     // .git alone then hands cmake an empty source dir, and the build fails
     // much later with missing dynarmic headers.
-    if src_dir.join(".git").exists() && src_dir.join("CMakeLists.txt").exists() {
+    if src_dir.join("CMakeLists.txt").exists()
+        && checked_out_commit(&src_dir).as_deref() == Some(DYNARMIC_COMMIT)
+    {
         return src_dir;
     }
     // Any leftover would make git clone fail; remove it.
@@ -131,21 +140,40 @@ fn ensure_dynarmic_src(workspace_root: &Path) -> PathBuf {
     let workspace_parent = workspace_root
         .parent()
         .expect("workspace root has a parent directory");
-    let status = Command::new("git")
-        .current_dir(workspace_parent)
-        .args([
-            "clone",
+    std::fs::create_dir_all(&src_dir).expect("create dynarmic-src");
+    let src = src_dir.to_str().expect("valid UTF-8 path");
+    for args in [
+        vec!["init", "--quiet", src],
+        vec![
+            "-C",
+            src,
+            "fetch",
+            "--quiet",
             "--depth=1",
-            "https://github.com/yuzu-mirror/dynarmic.git",
-            src_dir.to_str().expect("valid UTF-8 path"),
-        ])
-        .status()
-        .expect("failed to spawn git clone for dynarmic");
-    assert!(
-        status.success(),
-        "git clone of dynarmic into target/dynarmic-src failed"
-    );
+            DYNARMIC_URL,
+            DYNARMIC_COMMIT,
+        ],
+        vec!["-C", src, "checkout", "--quiet", "FETCH_HEAD"],
+    ] {
+        let status = Command::new("git")
+            .current_dir(workspace_parent)
+            .args(&args)
+            .status()
+            .expect("failed to spawn git for dynarmic");
+        assert!(status.success(), "git {args:?} for dynarmic failed");
+    }
     src_dir
+}
+
+/// The commit checked out in `dir`, if it is a git worktree.
+fn checked_out_commit(dir: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["-C", dir.to_str()?, "rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 /// Verify all system prerequisites before invoking cmake.
