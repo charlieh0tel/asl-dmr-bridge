@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "ambe"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "ambe-tool"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "ambe",
  "anyhow",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "ambeserver"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "ambe",
  "anyhow",
@@ -106,7 +106,7 @@ checksum = "fb5dfbc6d8d2675589ccbe4d0fd61df2419075625f8c1a62325e718e2b0049f9"
 
 [[package]]
 name = "asl-dmr-bridge"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "ambe",
  "anyhow",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "bmcli"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "anyhow",
  "brandmeister-api",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "brandmeister-api"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "dmr-types",
  "reqwest",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "dmr-events"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "dmr-types",
  "serde",
@@ -627,7 +627,7 @@ dependencies = [
 
 [[package]]
 name = "dmr-gateway"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "ambe",
  "dmr-events",
@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "dmr-subscriber"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "csv",
  "dmr-types",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "dmr-types"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "dmr-wire"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "dmr-types",
  "hex",
@@ -681,7 +681,7 @@ checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 
 [[package]]
 name = "dsp"
-version = "2.29.7"
+version = "2.30.0"
 
 [[package]]
 name = "dunce"
@@ -691,7 +691,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dv3000-wire"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "dmr-types",
  "proptest",
@@ -714,7 +714,7 @@ checksum = "5fdab65db9274e0168143841eb8f864a0a21f8b1b8d2ba6812bbe6024346e99e"
 
 [[package]]
 name = "dynarmic-sys"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "cc",
  "cmake",
@@ -1896,7 +1896,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pcm-utils"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "tempfile",
  "tracing",
@@ -3285,7 +3285,7 @@ dependencies = [
 
 [[package]]
 name = "usrp-tool"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3298,7 +3298,7 @@ dependencies = [
 
 [[package]]
 name = "usrp-wire"
-version = "2.29.7"
+version = "2.30.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
